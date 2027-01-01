@@ -1,0 +1,80 @@
+{
+  "name": "dsh-adaption-connect",
+  "version": "0.1.0",
+  "description": "Adaption provider for DeepSeek Harness: pool several Adaption API keys behind one provider, with automatic quota/rate-limit failover, reasoning levels, usage estimates and model refresh.",
+  "type": "module",
+  "license": "MIT",
+  "author": "ssfly33",
+  "homepage": "https://github.com/ssfly33/dsh-adaption-connect#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ssfly33/dsh-adaption-connect.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ssfly33/dsh-adaption-connect/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "adaption",
+    "llm",
+    "provider",
+    "api-key-pool",
+    "failover"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "icon.svg",
+    "locale/*.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.1.7-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-llm-pi-ai": ">=0.1.7-rc.1 <0.5.0-0",
+    "@deepseek-ai/schemastery": ">=3.18.1-rc.1 <4.0.0 || >=3.18.2 <4.0.0",
+    "@earendil-works/pi-ai": ">=1.0.0-0 <2.0.0",
+    "@deepseek-ai/dsh-client-ui-settings": ">=0.1.7-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-client-ui-slots": ">=0.1.7-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-client-locale": ">=0.1.7-rc.1 <0.5.0-0",
+    "react": "^18.2.0 || ^19.3.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-client-ui-settings": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-slots": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-locale": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  }
+}
