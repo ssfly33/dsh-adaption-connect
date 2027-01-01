@@ -14,6 +14,14 @@ is rejected, or the upstream is down.
 - **Selection strategy** — `fill-first` (use the first account until it is exhausted or fails; default) or `round-robin`
   (advance after every successful request). When every account is cooling down, the pool waits for the nearest one to
   thaw (bounded) and retries once.
+- **Session affinity** — one conversation (subagents follow their parent session) keeps the account it was last
+  assigned to for 24 h; new conversations advance the rotation. Affinity disables itself automatically under the
+  `least-used` strategy.
+- **Bulk import & batch probes** — paste one key per line to add many accounts at once; "Probe all accounts" and
+  "Probe all models" run in the background with live progress; "Show full keys" reveals the stored keys for copying.
+- **Runtime retry cooperation** — when DSH's retry layer is active, the adapter advertises a scaled retry budget
+  (8–24 re-entries, 300 ms → 5 s backoff) and clamps upstream `Retry-After` hints, so short blips retry quickly while
+  long cooldowns surface to the model immediately instead of burning retries.
 - **Model catalog** — refresh from the enabled accounts' `GET /models?type=hosted`; the merged list is pushed to DSH so
   the model picker updates without a restart. Built-in metadata (context window, modalities, prices) ships for the hosted
   models Adaption lists today.
@@ -55,7 +63,7 @@ Restart the DSH process after installing, updating or removing the plugin. Then 
 | Key (settings) | Default | Meaning |
 | --- | --- | --- |
 | `accounts` | `[]` | Key pool. Order is the failover order. `apiKey` uses DSH's `secret` role. |
-| `strategy` | `fill-first` | `fill-first` or `round-robin`. |
+| `strategy` | `fill-first` | `fill-first`, `round-robin` or `least-used`. |
 | `defaultEffort` | `auto` | Default reasoning depth (`auto` = omit `reasoning_effort`). |
 | `quotaCooldownMinutes` | `30` | How long an account is skipped after its credits are exhausted (402/quota). |
 | `contextWindowK` | `512` | Context size reported for Adaption models, in K tokens (capped per model at its own limit). |
@@ -82,6 +90,11 @@ never overwrites them.
 
 A streaming request that has already emitted a non-final chunk is not retried on another account: the error is surfaced
 instead of duplicating output. Requests that fail before emitting anything switch accounts transparently.
+
+When DSH's retry layer (`dsh-llm-retry`) is enabled, the adapter also reports a provider retry policy (8–24 re-entries
+scaled to the pool size, 300 ms → 5 s backoff) so transient failures re-enter the pool even after the internal
+candidate loop is exhausted. Waits the pool cannot satisfy within that window (every account cooling for minutes) are
+surfaced with `providerRetryAfterMs`, which makes the runtime give up promptly instead of retrying futilely.
 
 ## Models
 
@@ -119,7 +132,7 @@ used for the local estimate.
 - `index.js` — host half: the `adaption` `LlmAdapter`, the key pool, settings migration, HTTP routes
   - `GET /plugins/dsh-adaption-connect/status`
   - `POST /plugins/dsh-adaption-connect/action` (`add` / `remove` / `update` / `reset` / `resetUsage` / `settings` /
-    `refresh` / `probe` / `importCredential`)
+    `refresh` / `probe` / `addBulk` / `probeAll` / `probeAllModels` / `importCredential` / `revealKeys`)
 - `client.js` — browser half: the **Settings → Adaption** section
 - `cordis.patch.yml` — bundle load patch
 - `locale/*.json` — plugin metadata (title / description)
@@ -147,8 +160,9 @@ dsh plugin --profile desktop add github:ssfly33/dsh-adaption-connect
 
 1. 在 **设置 → Adaption** 填入 API Key（可命名、可填充值额度），点「添加并检测」，成功后会显示找到的模型数。
 2. 点「刷新模型列表」，然后在聊天界面的模型选择器里选择 `Adaption` 下的模型。
-3. 选号策略：`fill-first`（默认，先用第一个直到用尽或失败）或 `round-robin`（每次成功后换下一个）。所有账号都在冷却时，会等最早解冻的那个并重试一次。
-4. 思考深度：托管模型向 DSH 暴露 `off / minimal / low / medium / high / xhigh / max`，映射为 Adaption 的 `reasoning_effort`；可设「默认思考深度」，选 `auto` 时不发该字段。
+3. 选号策略：`fill-first`（默认，先用第一个直到用尽或失败）、`round-robin`（每次成功后换下一个）或 `least-used`（优先选最近一分钟请求最少、消耗最少的账号）。所有账号都在冷却时，会等最早解冻的那个并重试一次。同一会话（含子代理）默认 24 小时内保持上次成功的账号，新会话才推进轮换。
+4. 批量操作：在「批量导入」框里每行粘贴一个 Key（空白行与重复 Key 自动跳过）；「批量检测全部账号 / 全部模型」在后台逐个检测并显示进度；「显示完整 Key」用于查看/复制已保存的 Key。
+5. 思考深度：托管模型向 DSH 暴露 `off / minimal / low / medium / high / xhigh / max`，映射为 Adaption 的 `reasoning_effort`；可设「默认思考深度」，选 `auto` 时不发该字段。
 
 ### 用量说明
 

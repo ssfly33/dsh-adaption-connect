@@ -1,7 +1,7 @@
 {
   "name": "dsh-adaption-connect",
-  "version": "0.1.0",
-  "description": "Adaption provider for DeepSeek Harness: pool several Adaption API keys behind one provider, with automatic quota/rate-limit failover, reasoning levels, usage estimates and model refresh.",
+  "version": "0.2.0",
+  "description": "Adaption provider for DeepSeek Harness: pool several Adaption API keys behind one provider, with automatic quota/rate-limit failover, session affinity, least-used balancing, batch probes and usage estimates.",
   "type": "module",
   "license": "MIT",
   "author": "ssfly33",

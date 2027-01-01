@@ -108,6 +108,20 @@ window.__ModuleLoader__.load({
         'probe.resultFail': '不可用',
         'probe.modelsFound': '找到模型数',
         'probe.latency': '耗时',
+        'accounts.bulk': '批量导入（每行一个 Key）',
+        'accounts.bulkPlaceholder': '每行一个 API Key（pt_live_…）；空白行和重复 Key 会被忽略',
+        'accounts.bulkAdd': '批量导入',
+        'accounts.bulkImporting': '导入中…',
+        'accounts.bulkDone': '已导入 {n} 个账号',
+        'accounts.bulkSkipped': '跳过 {n} 个（空白或重复）',
+        'accounts.showKeys': '显示完整 Key',
+        'accounts.hideKeys': '隐藏完整 Key',
+        'probe.batch': '批量检测全部账号',
+        'probe.batchRunning': '后台检测中（{d}/{t}）…',
+        'probe.batchModels': '批量检测全部模型',
+        'probe.batchModelHint': '模型批量检测用第一个可用账号逐个发最小对话请求',
+        'probe.batchDone': '上次批量检测完成，共 {n} 个目标',
+        'settings.strategy.least-used': '负载均衡：优先选最近请求最少、消耗最少的账号',
       },
       en: {
         'nav.panel': 'Adaption',
@@ -197,10 +211,28 @@ window.__ModuleLoader__.load({
         'probe.resultFail': 'Unavailable',
         'probe.modelsFound': 'models found',
         'probe.latency': 'latency',
+        'accounts.bulk': 'Bulk import (one key per line)',
+        'accounts.bulkPlaceholder': 'One API key per line (pt_live_…); blank lines and duplicates are ignored',
+        'accounts.bulkAdd': 'Import',
+        'accounts.bulkImporting': 'Importing…',
+        'accounts.bulkDone': 'Imported {n} accounts',
+        'accounts.bulkSkipped': 'Skipped {n} (blank or duplicate)',
+        'accounts.showKeys': 'Show full keys',
+        'accounts.hideKeys': 'Hide full keys',
+        'probe.batch': 'Probe all accounts',
+        'probe.batchRunning': 'Probing in background ({d}/{t})…',
+        'probe.batchModels': 'Probe all models',
+        'probe.batchModelHint': 'Model batch probe sends a minimal chat request per model from the first usable account',
+        'probe.batchDone': 'Last batch probe finished: {n} targets',
+        'settings.strategy.least-used': 'Least-used: prefer the account with the fewest recent requests and lowest spend',
       },
     }
 
     function fallbackT(key) { return key }
+
+    function fillVars(text, vars) {
+      return String(text || '').replace(/\{(\w+)\}/gu, (m, k) => (vars && vars[k] !== undefined && vars[k] !== null ? String(vars[k]) : m))
+    }
 
     /* ------------------------------------------------------------- styles */
 
@@ -440,6 +472,9 @@ window.__ModuleLoader__.load({
       const [contextK, setContextK] = React.useState('512')
       const [probeModel, setProbeModel] = React.useState('')
       const [probes, setProbes] = React.useState({})
+      const [bulkText, setBulkText] = React.useState('')
+      const [showKeys, setShowKeys] = React.useState(false)
+      const [reveal, setReveal] = React.useState(null)
       const [dragId, setDragId] = React.useState('')
       const [dragOverId, setDragOverId] = React.useState('')
       const [editId, setEditId] = React.useState('')
@@ -474,6 +509,14 @@ window.__ModuleLoader__.load({
       const models = (status && status.models) || EMPTY
       const accounts = (status && status.accounts) || EMPTY
       const settings = (status && status.settings) || { strategy: 'fill-first', defaultEffort: 'auto', quotaCooldownMinutes: 30 }
+      const batch = (status && status.probe) || null
+      const batchRunning = Boolean(batch && batch.running)
+
+      React.useEffect(() => {
+        if (!batchRunning) return undefined
+        const fast = setInterval(() => { refresh() }, 2000)
+        return () => clearInterval(fast)
+      }, [batchRunning, refresh])
 
       React.useEffect(() => {
         setCooldown(String(settings.quotaCooldownMinutes ?? 30))
@@ -663,6 +706,40 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const submitBulk = async (event) => {
+        if (event && event.preventDefault) event.preventDefault()
+        setNotice('')
+        const response = await runAction('addBulk', { action: 'addBulk', items: bulkText })
+        const result = response && response.result
+        if (result) {
+          const added = (result.added || []).length
+          const skipped = (result.skipped || []).length
+          setNotice(fillVars(t('accounts.bulkDone'), { n: added }) + (skipped > 0 ? ' · ' + fillVars(t('accounts.bulkSkipped'), { n: skipped }) : ''))
+          if (added > 0) setBulkText('')
+        }
+      }
+
+      const revealKeysToggle = async () => {
+        if (showKeys) { setShowKeys(false); return }
+        setNotice('')
+        const response = await runAction('revealKeys', { action: 'revealKeys' })
+        const result = response && response.result
+        if (result && Array.isArray(result.keys)) {
+          setReveal(result)
+          setShowKeys(true)
+        }
+      }
+
+      const startBatchProbe = async (action) => {
+        setNotice('')
+        try {
+          await postAction({ action })
+          await refresh()
+        } catch (e) {
+          setError(t('error.action') + ((e && e.message) ? e.message : String(e)))
+        }
+      }
+
       if (!loaded) {
         return h('div', { className: 'dsap-page' }, h('div', { className: 'dsap-hint' }, t('loading')))
       }
@@ -723,6 +800,33 @@ window.__ModuleLoader__.load({
                 h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: importCredential }, busy === 'importCredential' ? t('accounts.importing') : t('accounts.import')),
               )
             : null,
+          h('div', { className: 'dsap-hint' }, t('accounts.bulk')),
+          h('form', { className: 'dsap-form', onSubmit: submitBulk },
+            h('textarea', {
+              className: 'dsap-input',
+              rows: 3,
+              placeholder: t('accounts.bulkPlaceholder'),
+              value: bulkText,
+              onChange: (e) => setBulkText(e.target.value),
+              style: { flex: '1 1 260px', resize: 'vertical', fontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace' },
+            }),
+            h('button', { className: 'dsap-btn', type: 'submit', disabled: Boolean(busy) || bulkText.trim() === '' },
+              busy === 'addBulk' ? t('accounts.bulkImporting') : t('accounts.bulkAdd')),
+          ),
+          h('div', { className: 'dsap-row' },
+            h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: revealKeysToggle },
+              showKeys ? t('accounts.hideKeys') : t('accounts.showKeys')),
+          ),
+          showKeys && reveal && Array.isArray(reveal.keys)
+            ? h('div', { className: 'dsap-models' },
+                reveal.keys.map((k) => h('span', {
+                  key: k.id,
+                  className: 'dsap-chip',
+                  style: { fontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace' },
+                  title: k.apiKey,
+                }, k.name + ' · ' + k.apiKey)),
+              )
+            : null,
         ),
 
         h('section', { className: 'dsap-card' },
@@ -737,6 +841,7 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: 'fill-first' }, t('settings.strategy.fill-first')),
               h('option', { value: 'round-robin' }, t('settings.strategy.round-robin')),
+              h('option', { value: 'least-used' }, t('settings.strategy.least-used')),
             ),
           ),
           h('div', { className: 'dsap-row' },
@@ -825,6 +930,34 @@ window.__ModuleLoader__.load({
               busy === 'probeModel' ? t('account.testing') : t('probe.run')),
           ),
           probes.model ? h('div', { className: 'dsap-result ' + (probes.model.ok ? 'dsap-ok' : 'dsap-error') }, probes.model.text) : null,
+          h('div', { className: 'dsap-row' },
+            h('button', {
+              className: 'dsap-btn dsap-btn--small',
+              disabled: Boolean(busy) || batchRunning,
+              onClick: () => startBatchProbe('probeAll'),
+            }, t('probe.batch')),
+            h('button', {
+              className: 'dsap-btn dsap-btn--small',
+              disabled: Boolean(busy) || batchRunning || models.length === 0,
+              onClick: () => startBatchProbe('probeAllModels'),
+            }, t('probe.batchModels')),
+            h('span', { className: 'dsap-hint' }, t('probe.batchModelHint')),
+          ),
+          batch ? h('div', { className: 'dsap-hint' },
+            batch.running
+              ? fillVars(t('probe.batchRunning'), { d: batch.done, t: batch.total })
+              : (batch.error ? t('error.action') + batch.error : fillVars(t('probe.batchDone'), { n: batch.total })),
+          ) : null,
+          batch && Array.isArray(batch.results) && batch.results.length > 0
+            ? h('div', { className: 'dsap-models' },
+                batch.results.map((r) => h('span', {
+                  key: r.id,
+                  className: 'dsap-chip',
+                  style: r.ok ? undefined : { color: 'var(--dsw-alias-state-error-primary,#ef4444)' },
+                  title: (r.error ? r.error + ' · ' : '') + 'HTTP ' + (r.status || 0) + ' · ' + (r.latencyMs ?? 0) + ' ms' + (r.accountName ? ' · ' + r.accountName : ''),
+                }, (r.ok ? '✓ ' : '✗ ') + r.name)),
+              )
+            : null,
         ),
       )
     }

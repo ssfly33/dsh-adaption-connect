@@ -84,6 +84,21 @@ function maxOutputTokensFor(entry, meta, contextWindow) {
   const wanted = num(entry?.maxTokens) || meta?.contextWindow || contextWindow
   return Math.max(1, Math.min(MAX_OUTPUT_TOKENS, wanted, contextWindow))
 }
+// Default credit top-up assumed for a newly added key (Adaption's typical signup grant).
+const DEFAULT_CREDIT_TOP_UP = 1250
+// Loop-level retry policy handed to dsh-llm-retry: account-level failures are
+// retried by re-entering stream() on the pool, so the runtime may retry a
+// surfaced failure instead of giving the whole turn up.
+const POOL_RETRYABLE_CODES = ['AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'PI_AI_ERROR']
+// A surfaced Retry-After describes the one failed ACCOUNT, not the pool. Clamp
+// it so the runtime retry re-enters quickly (often on another account) instead
+// of backing off for the full per-account cooldown — or giving up because the
+// per-account wait exceeds the runtime's maxDelayMs.
+const SURFACE_RETRY_AFTER_CAP_MS = 1500
+// Session affinity: how long a session→account binding is kept, and the window
+// used to count "recent requests" for the least-used strategy.
+const AFFINITY_TTL_MS = 24 * 60 * 60 * 1000
+const RECENT_WINDOW_MS = 60000
 
 const IMAGE_BUDGETS = {
   maxRequestImages: 1e6,
@@ -131,7 +146,7 @@ const catalogModelSchema = z.object({
 /** Plugin configuration kept in DSH settings (profile cordis.patch.yml). */
 export const Config = z.object({
   accounts: asVolatile(z.array(accountSchema).default([]).description('Adaption API key pool. Order is the failover order (drag to reorder in Settings → Adaption).')),
-  strategy: asVolatile(z.union([z.const('fill-first'), z.const('round-robin')]).default('fill-first').description('Account selection: fill-first uses the first account until it is exhausted or fails; round-robin advances after each successful request.')),
+  strategy: asVolatile(z.union([z.const('fill-first'), z.const('round-robin'), z.const('least-used')]).default('fill-first').description('Account selection: fill-first uses the first account until it is exhausted or fails; round-robin advances after each successful request; least-used picks the account with the fewest requests in the last 60s (ties: lower estimated credits, then pool order).')),
   defaultEffort: asVolatile(z.union([z.const('auto'), ...EFFORTS.map((id) => z.const(id))]).default('auto').description('Default reasoning depth for Adaption models; auto omits it and lets Adaption decide.')),
   quotaCooldownMinutes: asVolatile(z.number().min(1).max(1440).default(30).description('Minutes an account is skipped after its credits are exhausted (402/quota error).')),
   contextWindowK: asVolatile(z.number().min(1).max(4096).default(512).description('Context size reported for Adaption models, in K tokens (default 512). Capped per model at the maximum the model accepts.')),
@@ -264,7 +279,7 @@ function normalizeConfig(raw) {
     .filter((m) => m.id !== '')
   return {
     accounts,
-    strategy: source.strategy === 'round-robin' ? 'round-robin' : 'fill-first',
+    strategy: source.strategy === 'round-robin' || source.strategy === 'least-used' ? source.strategy : 'fill-first',
     defaultEffort: source.defaultEffort !== 'auto' && EFFORT_SET.has(source.defaultEffort) ? source.defaultEffort : 'auto',
     quotaCooldownMinutes: Number.isFinite(minutes) && minutes > 0 ? Math.min(minutes, 1440) : 30,
     contextWindowK: Number.isFinite(contextWindowK) && contextWindowK > 0 ? Math.min(contextWindowK, 4096) : 512,
@@ -273,7 +288,7 @@ function normalizeConfig(raw) {
 }
 
 function freshRuntime() {
-  return { version: STATE_VERSION, usage: {}, health: {}, cursor: 0, lastRefreshAt: 0, lastRefreshError: '' }
+  return { version: STATE_VERSION, usage: {}, health: {}, cursor: 0, rotateCursor: 0, sessionAffinity: {}, lastRefreshAt: 0, lastRefreshError: '' }
 }
 
 function loadRuntimeFile(file) {
@@ -367,6 +382,23 @@ function failureFromError(error) {
   }
 }
 
+/** Clamp a surfaced failure's Retry-After (per-account) so the runtime retries the pool quickly. */
+function surfaceFailure(failure) {
+  const retryAfterMs = num(failure?.providerRetryAfterMs)
+  if (!retryAfterMs || retryAfterMs <= SURFACE_RETRY_AFTER_CAP_MS) return failure
+  return { ...failure, providerRetryAfterMs: SURFACE_RETRY_AFTER_CAP_MS }
+}
+
+/**
+ * Failure surfaced after the pool exhausted its bounded waits (everything
+ * cooling or dead): advertise the long remaining wait so dsh-llm-retry gives
+ * up instead of re-entering the same wall up to maxRetries times.
+ */
+function surfaceWaitFailure(failure, waitMs = 0) {
+  const base = failure ?? { code: 'RATE_LIMIT', message: 'Adaption: no usable account is ready right now.' }
+  return { ...base, providerRetryAfterMs: Math.max(num(base.providerRetryAfterMs), 60000, Math.round(waitMs)) }
+}
+
 function finishError(failure) {
   return { type: 'finish', reason: { kind: 'error', failure } }
 }
@@ -408,6 +440,9 @@ class AdaptionPool {
     this.saveChain = Promise.resolve()
     this.writeChain = Promise.resolve()
     this.onCatalogChanged = undefined
+    this.getSessions = typeof options.getSessions === 'function' ? options.getSessions : null
+    this.recentEvents = []
+    this.probeRun = null
 
     const raw = loadRuntimeFile(this.file) ?? (options.file ? null : loadRuntimeFile(legacyStateFile()))
     const migratedState = raw !== null && !existsSync(this.file)
@@ -430,6 +465,11 @@ class AdaptionPool {
       runtime.cursor = Number.isFinite(raw.cursor) ? Math.trunc(raw.cursor) : 0
       runtime.lastRefreshAt = num(raw.lastRefreshAt)
       runtime.lastRefreshError = clampText(typeof raw.lastRefreshError === 'string' ? raw.lastRefreshError : '', 400)
+    }
+    runtime.rotateCursor = Number.isFinite(raw.rotateCursor) ? Math.trunc(raw.rotateCursor) : 0
+    for (const [key, entry] of Object.entries(raw.sessionAffinity && typeof raw.sessionAffinity === 'object' ? raw.sessionAffinity : {})) {
+      if (!entry || typeof entry !== 'object' || typeof entry.accountId !== 'string' || entry.accountId === '') continue
+      runtime.sessionAffinity[clampText(String(key), 200)] = { accountId: entry.accountId, updatedAt: num(entry.updatedAt) }
     }
     this.runtime = runtime
 
@@ -530,19 +570,32 @@ class AdaptionPool {
    * quota, transient failure) are skipped; `nextReadyAt()` tells when the
    * earliest one comes back so the stream can wait before giving up.
    */
-  orderedCandidates(now = Date.now()) {
+  orderedCandidates(now = Date.now(), preferredId) {
     const accounts = this.config.accounts
     const usable = accounts.filter((a) => this.accountUsable(a, now))
     if (usable.length === 0) return []
     const ready = usable.filter((a) => !(this.healthOf(a.id).cooldownUntil > now))
     if (ready.length === 0) return []
-    if (this.config.strategy === 'fill-first') return ready
-    const count = accounts.length
-    const start = count > 0 ? ((this.runtime.cursor % count) + count) % count : 0
-    const ordered = []
-    for (let i = 0; i < count; i += 1) {
-      const account = accounts[(start + i) % count]
-      if (ready.includes(account)) ordered.push(account)
+    let ordered
+    if (this.config.strategy === 'least-used') {
+      ordered = [...ready].sort((a, b) =>
+        this.recentRequests(a.id, now) - this.recentRequests(b.id, now)
+        || this.usageOf(a.id).estimatedCredits - this.usageOf(b.id).estimatedCredits
+        || accounts.indexOf(a) - accounts.indexOf(b))
+    } else if (this.config.strategy === 'fill-first') {
+      ordered = ready
+    } else {
+      const count = accounts.length
+      const start = count > 0 ? ((this.runtime.cursor % count) + count) % count : 0
+      ordered = []
+      for (let i = 0; i < count; i += 1) {
+        const account = accounts[(start + i) % count]
+        if (ready.includes(account)) ordered.push(account)
+      }
+    }
+    if (preferredId) {
+      const preferred = ordered.find((a) => a.id === preferredId)
+      if (preferred) ordered = [preferred, ...ordered.filter((a) => a !== preferred)]
     }
     return ordered
   }
@@ -557,7 +610,96 @@ class AdaptionPool {
     return earliest
   }
 
+  /* ------------------------------------------------------ session affinity */
+
+  /**
+   * Conversation key for affinity: a subagent (or rewind child) follows its
+   * parent lineage to the root session, so a whole conversation tree shares
+   * one preferred account. Falls back to the raw session id when the sessions
+   * service is unavailable.
+   */
+  async resolveSessionKey(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string') return null
+    try {
+      const store = typeof this.getSessions === 'function' ? this.getSessions() : null
+      const get = store && typeof store.get === 'function' ? store.get.bind(store) : null
+      if (!get) return sessionId
+      let session = await get(sessionId)
+      let guard = 0
+      while (session && guard < 16) {
+        const header = session.header
+        const origin = header?.origin
+        const isChild = origin === 'subagent' || origin === 'rewind' || (origin === undefined && num(header?.delegationDepth) > 0)
+        if (!isChild || !header.parentSession) break
+        const parent = await get(header.parentSession)
+        if (!parent) break
+        session = parent
+        guard += 1
+      }
+      const id = session?.id
+      return typeof id === 'string' && id !== '' ? id : sessionId
+    } catch {
+      return sessionId
+    }
+  }
+
+  /** Bound account for a conversation, when the binding still points at a usable account. */
+  affinityAccountId(sessionKey, now = Date.now()) {
+    const entry = this.runtime.sessionAffinity[sessionKey]
+    if (!entry || typeof entry.accountId !== 'string') return null
+    if (entry.updatedAt > 0 && now - entry.updatedAt > AFFINITY_TTL_MS) {
+      delete this.runtime.sessionAffinity[sessionKey]
+      return null
+    }
+    const account = this.config.accounts.find((a) => a.id === entry.accountId)
+    if (!account || !this.accountUsable(account, now)) return null
+    return entry.accountId
+  }
+
+  /**
+   * Bind a conversation to the next account in the rotation (a new
+   * conversation moves to the following account). Returns the account, or
+   * null when nothing is ready right now.
+   */
+  assignAffinity(sessionKey, now = Date.now()) {
+    if (!sessionKey) return null
+    const usable = this.config.accounts.filter((a) => this.accountUsable(a, now))
+    const ready = usable.filter((a) => !(this.healthOf(a.id).cooldownUntil > now))
+    if (ready.length === 0) return null
+    const count = this.config.accounts.length
+    const start = count > 0 ? ((this.runtime.rotateCursor % count) + count) % count : 0
+    for (let i = 0; i < count; i += 1) {
+      const account = this.config.accounts[(start + i) % count]
+      if (!ready.includes(account)) continue
+      this.runtime.sessionAffinity[sessionKey] = { accountId: account.id, updatedAt: now }
+      const index = this.config.accounts.findIndex((a) => a.id === account.id)
+      this.runtime.rotateCursor = count > 0 ? (index + 1) % count : 0
+      this.pruneAffinity(now)
+      this.persist()
+      return account
+    }
+    return null
+  }
+
+  pruneAffinity(now = Date.now()) {
+    const known = new Set(this.config.accounts.map((a) => a.id))
+    for (const [key, entry] of Object.entries(this.runtime.sessionAffinity)) {
+      if (!entry || typeof entry !== 'object') { delete this.runtime.sessionAffinity[key]; continue }
+      if (!known.has(entry.accountId) || (entry.updatedAt > 0 && now - entry.updatedAt > AFFINITY_TTL_MS)) delete this.runtime.sessionAffinity[key]
+    }
+  }
+
+  /** Requests recorded for one account inside the least-used rolling window. */
+  recentRequests(accountId, now = Date.now()) {
+    const cutoff = now - RECENT_WINDOW_MS
+    if (this.recentEvents.length > 0) this.recentEvents = this.recentEvents.filter((event) => event && event.ts >= cutoff)
+    let count = 0
+    for (const event of this.recentEvents) if (event.id === accountId) count += 1
+    return count
+  }
+
   addUsage(accountId, usage, modelId) {
+    this.recentEvents.push({ ts: Date.now(), id: accountId })
     const account = this.usageOf(accountId)
     const input = num(usage?.inputTokens)
     const output = num(usage?.outputTokens)
@@ -570,7 +712,7 @@ class AdaptionPool {
     account.estimatedCredits = round6(account.estimatedCredits + costCredits(modelId, { inputTokens: input, outputTokens: output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite }))
   }
 
-  noteSuccess(accountId, usage, modelId) {
+  noteSuccess(accountId, usage, modelId, sessionKey) {
     const now = Date.now()
     const health = this.healthOf(accountId)
     health.state = 'ok'
@@ -579,6 +721,7 @@ class AdaptionPool {
     health.lastError = ''
     health.lastSuccessAt = now
     health.lastUsedAt = now
+    if (sessionKey) this.runtime.sessionAffinity[sessionKey] = { accountId, updatedAt: now }
     this.usageOf(accountId).requests += 1
     this.addUsage(accountId, usage, modelId)
     if (this.config.strategy !== 'fill-first') {
@@ -640,7 +783,7 @@ class AdaptionPool {
     if (apiKey === '') throw new Error('API key is required')
     if (/\s/.test(apiKey)) throw new Error('API key must not contain whitespace')
     if (this.config.accounts.some((a) => a.apiKey === apiKey)) throw new Error('This API key is already in the pool')
-    let creditTopUp = 0
+    let creditTopUp = DEFAULT_CREDIT_TOP_UP
     if (payload.creditTopUp !== undefined && payload.creditTopUp !== null && payload.creditTopUp !== '') {
       const value = Number(payload.creditTopUp)
       if (!Number.isFinite(value) || value < 0) throw new Error('Top-up credits must be a non-negative number')
@@ -657,6 +800,51 @@ class AdaptionPool {
     this.runtime.health[account.id] = freshHealth()
     this.runtime.usage[account.id] = freshUsage()
     return account
+  }
+
+  /** Bulk import: parsed client-side from one-key-per-line text; duplicates and blanks are skipped. */
+  async addAccountsBulk(payload = {}) {
+    const items = Array.isArray(payload.items) ? payload.items : []
+    if (items.length === 0) throw new Error('没有可导入的 API key')
+    if (items.length > 100) throw new Error('单次最多导入 100 个 key')
+    const added = []
+    const skipped = []
+    for (const [index, item] of items.entries()) {
+      const apiKey = typeof item?.apiKey === 'string' ? item.apiKey.trim() : ''
+      if (apiKey === '' || /\s/.test(apiKey)) {
+        skipped.push(`第 ${index + 1} 项：key 为空或含空白字符`)
+        continue
+      }
+      if (this.config.accounts.some((a) => a.apiKey === apiKey)) {
+        skipped.push(`…${apiKey.slice(-4)}：已在池中`)
+        continue
+      }
+      let creditTopUp = DEFAULT_CREDIT_TOP_UP
+      if (item.creditTopUp !== undefined && item.creditTopUp !== null && item.creditTopUp !== '') {
+        const value = Number(item.creditTopUp)
+        if (!Number.isFinite(value) || value < 0) {
+          skipped.push(`…${apiKey.slice(-4)}：余额不是非负数字`)
+          continue
+        }
+        creditTopUp = value
+      }
+      added.push(normalizeConfigAccount({
+        id: randomUUID(),
+        name: cleanName(item.name) || `Account ${this.config.accounts.length + added.length + 1}`,
+        apiKey,
+        creditTopUp,
+        enabled: true,
+      }, this.config.accounts.length + added.length))
+    }
+    if (added.length > 0) {
+      await this.applyConfigChange((config) => { config.accounts.push(...added) })
+      for (const account of added) {
+        this.runtime.health[account.id] = freshHealth()
+        this.runtime.usage[account.id] = freshUsage()
+      }
+      this.persist()
+    }
+    return { added: added.map((a) => ({ id: a.id, name: a.name })), skipped }
   }
 
   async updateAccount(id, patch) {
@@ -709,6 +897,9 @@ class AdaptionPool {
     })
     delete this.runtime.health[id]
     delete this.runtime.usage[id]
+    for (const [key, entry] of Object.entries(this.runtime.sessionAffinity)) {
+      if (entry && entry.accountId === id) delete this.runtime.sessionAffinity[key]
+    }
     const count = this.config.accounts.length
     this.runtime.cursor = count === 0 ? 0 : this.runtime.cursor % count
     this.persist()
@@ -732,7 +923,7 @@ class AdaptionPool {
   async updateSettings(patch) {
     const next = { ...this.config }
     if (patch.strategy !== undefined) {
-      if (patch.strategy !== 'round-robin' && patch.strategy !== 'fill-first') throw new Error('Unknown strategy')
+      if (patch.strategy !== 'round-robin' && patch.strategy !== 'fill-first' && patch.strategy !== 'least-used') throw new Error('Unknown strategy')
       next.strategy = patch.strategy
     }
     if (patch.defaultEffort !== undefined) {
@@ -788,6 +979,7 @@ class AdaptionPool {
           enabled: a.enabled,
           creditTopUp,
           usage: { ...usage, estimatedCredits: round6(usage.estimatedCredits) },
+          recent: this.recentRequests(a.id, now),
           remainingCredits: remaining,
           health: {
             ...health,
@@ -807,8 +999,85 @@ class AdaptionPool {
       }),
       lastRefreshAt: this.runtime.lastRefreshAt,
       lastRefreshError: this.runtime.lastRefreshError,
+      probe: this.probeProgress(),
       time: now,
     }
+  }
+
+  /* ------------------------------------------------------ background probe */
+
+  /** Progress of the current/last background probe run, or null when none has run. */
+  probeProgress() {
+    const run = this.probeRun
+    if (!run) return null
+    return { kind: run.kind, running: run.running, total: run.total, done: run.done, results: run.results, error: run.error, startedAt: run.startedAt, finishedAt: run.finishedAt }
+  }
+
+  /**
+   * Kick off a background probe run and return immediately. kind 'accounts'
+   * checks every enabled account (connectivity via GET /models, or a real
+   * completion when payload.model names one); kind 'models' checks the model
+   * catalog one model at a time against a single account. Poll status().probe.
+   */
+  startProbe(payload = {}) {
+    const kind = payload.kind === 'models' ? 'models' : 'accounts'
+    if (this.probeRun && this.probeRun.running) throw new Error('已有探测任务正在进行，请稍候')
+    const accounts = this.config.accounts.filter((a) => a.enabled && typeof a.apiKey === 'string' && a.apiKey !== '')
+    if (accounts.length === 0) throw new Error('没有已启用的账号可探测')
+    const targets = []
+    if (kind === 'models') {
+      const account = typeof payload.accountId === 'string' && payload.accountId !== ''
+        ? accounts.find((a) => a.id === payload.accountId)
+        : accounts[0]
+      if (!account) throw new Error('没有可用于模型探测的账号')
+      for (const model of this.effectiveModels()) {
+        targets.push({ id: `m:${model.id}`, name: model.id, accountId: account.id, accountName: account.name, model: model.id })
+      }
+    } else {
+      const filterIds = Array.isArray(payload.accountIds) && payload.accountIds.length > 0 ? new Set(payload.accountIds.map(String)) : null
+      const model = typeof payload.model === 'string' && payload.model.trim() !== '' ? payload.model.trim() : null
+      for (const account of accounts) {
+        if (filterIds && !filterIds.has(account.id)) continue
+        targets.push({ id: `a:${account.id}`, name: account.name, accountId: account.id, accountName: account.name, model })
+      }
+    }
+    if (targets.length === 0) throw new Error('没有可探测的目标')
+    const run = { kind, running: true, total: targets.length, done: 0, results: [], error: '', startedAt: Date.now(), finishedAt: 0 }
+    this.probeRun = run
+    const queue = [...targets]
+    void (async () => {
+      try {
+        while (queue.length > 0) {
+          const target = queue.shift()
+          const account = this.config.accounts.find((a) => a.id === target.accountId)
+          let result
+          if (!account) {
+            result = { ...target, ok: false, status: 0, latencyMs: 0, error: '账号已被移除' }
+          } else if (target.model) {
+            const outcome = await this.probeModel(account, target.model, AbortSignal.timeout(45000))
+            result = { ...target, ok: outcome.ok === true, status: outcome.status, latencyMs: outcome.latencyMs, error: outcome.ok === true ? '' : outcome.error }
+          } else {
+            const outcome = await this.probe({ accountId: target.accountId })
+            result = { ...target, ok: outcome.ok === true, status: outcome.status, latencyMs: outcome.latencyMs, error: outcome.ok === true ? '' : outcome.error }
+          }
+          run.results.push(result)
+          run.done += 1
+          this.persist()
+        }
+        run.running = false
+        run.finishedAt = Date.now()
+      } catch (error) {
+        run.running = false
+        run.finishedAt = Date.now()
+        run.error = describeError(error)
+      }
+    })()
+    return { ok: true, kind, total: run.total }
+  }
+
+  /** Full API keys, for the Settings UI "show keys" view. Only via the action route (local GUI). */
+  revealKeys() {
+    return { keys: this.config.accounts.map((a) => ({ id: a.id, name: a.name, apiKey: a.apiKey })) }
   }
 
   /* ----------------------------------------------------------- API calls */
@@ -1123,7 +1392,18 @@ class AdaptionAdapter extends LlmAdapter {
   }
 
   providerRetryPolicy() {
-    return undefined
+    const usable = this.pool.config.accounts.filter((a) => this.pool.accountUsable(a, Date.now())).length
+    return {
+      mode: 'normal',
+      // The pool already rotates/fails-over internally; the runtime-level
+      // retry just re-enters stream() so the pool can pick (often a different,
+      // recovered) account. Scale with pool size, bounded for cost control.
+      maxRetries: Math.min(24, Math.max(8, usable * 2)),
+      retryableCodes: [...POOL_RETRYABLE_CODES],
+      initialDelayMs: 300,
+      maxDelayMs: 5000,
+      jitterRatio: 0.1,
+    }
   }
 
   async listModels(provider) {
@@ -1153,18 +1433,22 @@ class AdaptionAdapter extends LlmAdapter {
 
     const MAX_WAIT_MS = 90000
     const signal = options.signal
+    // Session affinity: one conversation (subagents follow their parent) keeps
+    // the account it was assigned to; new conversations advance the rotation.
+    const sessionKey = await this.pool.resolveSessionKey(options.sessionId)
+    const preferredId = this.pool.affinityAccountId(sessionKey) ?? this.pool.assignAffinity(sessionKey)?.id ?? null
     let waitedMs = 0
     let lastFailure
 
     while (true) {
-      const candidates = this.pool.orderedCandidates()
+      const candidates = this.pool.orderedCandidates(undefined, preferredId)
       if (candidates.length === 0) {
         const anyUsable = this.pool.config.accounts.some((a) => this.pool.accountUsable(a, Date.now()))
         if (!anyUsable) {
           const reason = this.pool.config.accounts.some((a) => a.enabled && a.apiKey)
             ? 'all enabled Adaption accounts are invalid or disabled'
             : 'no enabled Adaption account with an API key is configured'
-          yield finishError({ code: 'AUTH', message: `Adaption: ${reason}. Add, enable, or reset an account in Settings → Adaption.` })
+          yield finishError(surfaceWaitFailure({ code: 'AUTH', message: `Adaption: ${reason}. Add, enable, or reset an account in Settings → Adaption.` }))
           return
         }
         const nextAt = this.pool.nextReadyAt()
@@ -1175,12 +1459,12 @@ class AdaptionAdapter extends LlmAdapter {
           if (!completed) { yield finishAborted(); return }
           continue
         }
-        yield finishError(lastFailure ?? {
+        yield finishError(surfaceWaitFailure(lastFailure ?? {
           code: 'RATE_LIMIT',
           message: delay > 0
             ? `Adaption: all usable accounts are cooling down for about ${Math.ceil(delay / 1000)}s (rate limit / quota). Try again shortly.`
             : 'Adaption: no usable account is ready right now.',
-        })
+        }, delay))
         return
       }
 
@@ -1219,7 +1503,7 @@ class AdaptionAdapter extends LlmAdapter {
                 return
               }
               // Success.
-              this.pool.noteSuccess(account.id, attemptUsage, model)
+              this.pool.noteSuccess(account.id, attemptUsage, model, sessionKey)
               if (attemptUsage.inputTokens > 0 || attemptUsage.outputTokens > 0 || attemptUsage.cacheReadTokens > 0 || attemptUsage.cacheWriteTokens > 0) {
                 yield { type: 'usage', usage: attemptUsage }
               }
@@ -1248,7 +1532,7 @@ class AdaptionAdapter extends LlmAdapter {
         lastFailure = failure
         if (emitted || !verdict.retryable) {
           yield { type: 'usage', usage: attemptUsage }
-          yield finishError(failure)
+          yield finishError(surfaceFailure(failure))
           return
         }
         // Retryable failure before any content was streamed: try the next account.
@@ -1266,7 +1550,7 @@ class AdaptionAdapter extends LlmAdapter {
         if (!completed) { yield finishAborted(); return }
         continue
       }
-      yield finishError(lastFailure ?? { code: 'SERVER', message: 'Adaption: all accounts failed' })
+      yield finishError(surfaceWaitFailure(lastFailure ?? { code: 'SERVER', message: 'Adaption: all accounts failed' }))
       return
     }
   }
@@ -1349,6 +1633,9 @@ function makeActionHandler(pool, importFromDshCredential) {
         case 'add':
           result = await pool.addAndProbe(payload)
           break
+        case 'addBulk':
+          result = await pool.addAccountsBulk(payload)
+          break
         case 'remove':
           result = await pool.removeAccount(payload.id)
           break
@@ -1372,6 +1659,15 @@ function makeActionHandler(pool, importFromDshCredential) {
           break
         case 'probe':
           result = await pool.probe(payload)
+          break
+        case 'probeAll':
+          result = pool.startProbe({ kind: 'accounts', model: payload.model, accountIds: payload.accountIds })
+          break
+        case 'probeAllModels':
+          result = pool.startProbe({ kind: 'models', accountId: payload.accountId })
+          break
+        case 'revealKeys':
+          result = pool.revealKeys()
           break
         case 'importCredential':
           result = await importFromDshCredential()
@@ -1437,6 +1733,9 @@ export function apply(ctx, config) {
     writeConfig: writeSettingsConfig,
     getAttachments: () => {
       try { return ctx.get?.('attachments') } catch { return undefined }
+    },
+    getSessions: () => {
+      try { return ctx.get?.('sessions') } catch { return undefined }
     },
   })
   // Configuration read from the pre-rename namespace: re-commit it under the new namespace.
