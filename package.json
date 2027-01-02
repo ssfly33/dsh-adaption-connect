@@ -1,7 +1,7 @@
 {
   "name": "dsh-adaption-connect",
-  "version": "0.3.0",
-  "description": "Adaption provider for DeepSeek Harness: pool several Adaption API keys behind one provider, with automatic quota/rate-limit failover, session affinity, least-used balancing, batch probes and usage estimates.",
+  "version": "0.4.0",
+  "description": "Adaption provider for DeepSeek Harness: pool several Adaption API keys behind one provider, with built-in LRU placement, automatic quota/rate-limit failover, shared-limit breaker, optional request smoothing, batch probes, usage estimates and an optional sing-box proxy node pool.",
   "type": "module",
   "license": "MIT",
   "author": "ssfly33",
@@ -21,7 +21,9 @@
     "llm",
     "provider",
     "api-key-pool",
-    "failover"
+    "failover",
+    "proxy",
+    "sing-box"
   ],
   "exports": {
     ".": "./index.js",
@@ -32,6 +34,7 @@
   },
   "files": [
     "index.js",
+    "proxy.js",
     "client.js",
     "cordis.patch.yml",
     "README.md",

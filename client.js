@@ -53,6 +53,7 @@ window.__ModuleLoader__.load({
         'tab.accounts': '账号',
         'tab.models': '模型',
         'tab.settings': '设置',
+        'tab.proxy': '代理',
         'accounts.title': '账号池',
         'accounts.empty': '还没有账号。在下面填写一个 Adaption API Key 即可开始使用。',
         'accounts.importHint': 'DSH 凭据里已保存 ADAPTIONLABS_API_KEY：',
@@ -60,7 +61,7 @@ window.__ModuleLoader__.load({
         'accounts.importing': '导入中…',
         'accounts.importDone': '已从 DSH 凭据导入账号',
         'accounts.importExisting': '该 DSH 凭据已在账号池中',
-        'accounts.hint': '拖动账号左侧的把手调整使用顺序；“顺序”策略会一直使用最上面的可用账号，直到额度用尽或出错才换下一个。带“当前使用”标记的是下一个请求会用的账号。',
+        'accounts.hint': '新会话和子智能体会自动分配到最久未使用的可用 Key；在“顺序”模式下，同一会话的同一模型会沿用已分配账号，直到额度用尽、限流或出错才换下一个。带“当前使用”标记的是下一个请求会用的账号。拖动左侧把手可调整顺序。',
         'accounts.current': '当前使用',
         'accounts.currentPill': '当前使用：',
         'accounts.order': '使用顺序',
@@ -112,12 +113,11 @@ window.__ModuleLoader__.load({
         'unit.sec': '秒',
         'settings.title': '策略与上下文',
         'settings.strategy': '选号策略',
-        'settings.strategy.round-robin': '每个成功请求后切换到下一个账号',
-        'settings.strategy.fill-first': '先用最上面的账号，用尽或失败后换下一个',
-        'settings.strategy.least-used': '优先选最近请求最少、消耗最少的账号',
+        'settings.strategy.round-robin': '同一会话内，首个请求按 LRU 选号，之后每个成功后切换到下一个账号',
+        'settings.strategy.fill-first': '同一会话内沿用已分配账号，用尽或失败后换下一个',
+        'settings.lruHint': '新会话、子智能体，以及会话内切换模型后的首次请求，都会自动分配到最久未使用的可用 Key（内置 LRU，始终开启）。',
         'settings.strategy.fill-first.short': '顺序（fill-first）',
         'settings.strategy.round-robin.short': '轮询（round-robin）',
-        'settings.strategy.least-used.short': '负载均衡（least-used）',
         'settings.defaultEffort': '默认思考深度',
         'settings.effort.auto': '自动（不发送，由 Adaption 决定）',
         'settings.effortHint': '自动时不发送 reasoning_effort；手动档位若超出某个模型支持的范围，会自动回退到该模型可用的档位。',
@@ -130,6 +130,17 @@ window.__ModuleLoader__.load({
         'settings.contextWindowHint': '默认 4096（最大）。每个模型实际取“自身最大上下文”与“该值 × 1024”的较小者，并把结果显示在模型名后面（如 1M）；若经 bili 代理调用，请同步其上下文声明。',
         'settings.saveContext': '保存',
         'settings.saved': '已保存',
+        'settings.smooth': '平滑请求（限流保护，可选）',
+        'settings.smoothHint': '默认关闭。开启后限制同时在途的流式请求数，并让相邻请求的启动至少间隔指定毫秒，降低突发请求触发限流的概率。',
+        'settings.smoothOn': '已开启',
+        'settings.smoothOff': '已关闭',
+        'settings.maxConcurrent': '最大并发请求数',
+        'settings.maxConcurrentHint': '仅在开启平滑请求时生效，范围 1–8。',
+        'settings.minInterval': '请求最小间隔（毫秒）',
+        'settings.minIntervalHint': '仅在开启平滑请求时生效：相邻两次上游请求启动的最小间隔，范围 0–5000。',
+        'settings.invalidConcurrency': '最大并发数必须是不小于 1 的整数',
+        'settings.invalidInterval': '请求间隔必须是不小于 0 的数字（毫秒）',
+        'sharedLimit.banner': '检测到多个账号在短时间内同时被限流（疑似 IP / 共享限流）：已暂停轮换尝试，约 {s} 秒后自动恢复。',
         'models.title': '模型列表',
         'models.refresh': '刷新模型列表',
         'models.refreshing': '刷新中…',
@@ -163,6 +174,7 @@ window.__ModuleLoader__.load({
         'accounts.bulkImporting': '导入中…',
         'accounts.bulkDone': '已导入 {n} 个账号',
         'accounts.bulkSkipped': '跳过 {n} 个（空白或重复）',
+        'accounts.bulkEmpty': '没有可导入的 Key（每行一个）',
         'accounts.showKeys': '显示完整 Key',
         'accounts.hideKeys': '隐藏完整 Key',
         'probe.batch': '检测全部账号',
@@ -170,6 +182,76 @@ window.__ModuleLoader__.load({
         'probe.batchModels': '检测全部模型',
         'probe.batchDone': '上次检测完成，共 {n} 个目标',
         'probe.batchError': '检测失败：',
+        'proxy.title': '代理节点池',
+        'proxy.hint': '订阅按 sing-box 格式拉取，只保留节点（规则、分组、DNS 全部丢弃）。每个活跃 API Key 使用一个节点：优先绑定最快的空闲可用节点，节点失效时才换绑。',
+        'proxy.alert': '节点不足',
+        'proxy.healthy': '可用节点数量足够',
+        'proxy.usableNodes': '可用节点',
+        'proxy.activeApis': '活跃 API',
+        'proxy.missing': '缺少',
+        'proxy.subscription': '订阅',
+        'proxy.subscriptionPlaceholder': '订阅链接（sing-box 格式，https://…）',
+        'proxy.subscriptionSaved': '已保存订阅：',
+        'proxy.subscriptionUnset': '尚未设置订阅链接',
+        'proxy.save': '保存',
+        'proxy.saveAndFetch': '保存并拉取',
+        'proxy.fetch': '重新拉取',
+        'proxy.fetching': '拉取中…',
+        'proxy.fetchedAt': '拉取时间',
+        'proxy.nodeCount': '节点数',
+        'proxy.checkInterval': '定时检测间隔（分钟）',
+        'proxy.core': '代理内核（sing-box）',
+        'proxy.coreStatus': '状态',
+        'proxy.coreNotInstalled': '未安装',
+        'proxy.coreStopped': '已停止',
+        'proxy.coreStarting': '启动中',
+        'proxy.coreRunning': '运行中',
+        'proxy.coreError': '错误',
+        'proxy.install': '安装内核',
+        'proxy.installing': '安装中…',
+        'proxy.start': '启动',
+        'proxy.stop': '停止',
+        'proxy.restart': '重启',
+        'proxy.enabled': '启用代理',
+        'proxy.nodes': '节点（按订阅原顺序；停用或无效的排在最后）',
+        'proxy.test': '测速',
+        'proxy.testing': '测速中',
+        'proxy.enableAll': '全部启用',
+        'proxy.disableAll': '全部停用',
+        'proxy.noNodes': '还没有节点，先保存订阅并拉取。',
+        'proxy.nodeName': '节点',
+        'proxy.nodeType': '类型',
+        'proxy.nodeLatency': '延迟',
+        'proxy.nodeStatus': '状态',
+        'proxy.nodeUsable': '可用',
+        'proxy.nodeInvalid': '无效',
+        'proxy.nodeUntested': '未测',
+        'proxy.assignments': '活跃 API 绑定',
+        'proxy.direct': '直连（无可用节点）',
+        'proxy.noAssignments': '没有活跃的 API Key。',
+        'proxy.corePath': '自定义 sing-box 路径（可选）',
+        'proxy.installHint': '首次启用需要下载 sing-box（约 30 MB）到本机插件数据目录；下载失败时可把内核路径指到本机已有的 sing-box。',
+        'proxy.lastCheck': '上次检测',
+        'proxy.saveSettings': '保存设置',
+        'proxy.fetchDone': '拉取完成：{n} 个节点',
+        'proxy.tlsRepaired': '已自动修正 {n} 个 vmess 节点的 TLS 标记（订阅标为 TLS，但服务器实际是明文 ws）',
+        'proxy.searchPlaceholder': '搜索节点名称或类型…',
+        'proxy.filter.all': '全部',
+        'proxy.filter.enabled': '已启用',
+        'proxy.filter.usable': '可用',
+        'proxy.filter.failed': '失败',
+        'proxy.filter.untested': '未测',
+        'proxy.filter.disabled': '已停用',
+        'proxy.selected': '已选',
+        'proxy.enableSelected': '启用所选',
+        'proxy.disableSelected': '停用所选',
+        'proxy.selectAll': '全选可见',
+        'proxy.clearSelection': '清空选择',
+        'proxy.selectHint': '点击行选择；Shift 连选，Ctrl/⌘ 多选；在列表内拖动可框选。',
+        'proxy.enableNode': '启用该节点',
+        'proxy.selectionDone': '已更新 {n} 个节点',
+        'proxy.applying': '应用中…',
+        'proxy.noMatch': '没有匹配的节点。',
       },
       en: {
         'nav.panel': 'Adaption',
@@ -197,6 +279,7 @@ window.__ModuleLoader__.load({
         'tab.accounts': 'Accounts',
         'tab.models': 'Models',
         'tab.settings': 'Settings',
+        'tab.proxy': 'Proxy',
         'accounts.title': 'Accounts',
         'accounts.empty': 'No accounts yet. Add an Adaption API key below to get started.',
         'accounts.importHint': 'DSH credentials already hold ADAPTIONLABS_API_KEY: ',
@@ -204,7 +287,7 @@ window.__ModuleLoader__.load({
         'accounts.importing': 'Importing…',
         'accounts.importDone': 'Imported the account from DSH credentials',
         'accounts.importExisting': 'That DSH credential is already in the pool',
-        'accounts.hint': 'Drag the handle at the left of an account to change its order. The default "fill-first" strategy keeps using the first usable account until it fails or runs out. The "In use" badge marks the account the next request will use.',
+        'accounts.hint': 'New sessions and subagents are automatically placed on the least-recently-used ready key. In fill-first mode the same model in a session keeps its assigned account until quota runs out, it is rate limited, or it fails. The "In use" badge marks the account the next request will use. Drag the handle at the left to change the pool order.',
         'accounts.current': 'In use',
         'accounts.currentPill': 'In use: ',
         'accounts.order': 'Pool order',
@@ -256,12 +339,11 @@ window.__ModuleLoader__.load({
         'unit.sec': 'sec',
         'settings.title': 'Strategy & context',
         'settings.strategy': 'Account selection',
-        'settings.strategy.round-robin': 'Advance to the next account after each successful request',
-        'settings.strategy.fill-first': 'Use the first account until it fails or runs out',
-        'settings.strategy.least-used': 'Prefer the account with the fewest recent requests and lowest spend',
+        'settings.strategy.round-robin': 'Inside a session, the first request uses the LRU placement, then each success advances to the next account',
+        'settings.strategy.fill-first': 'Inside a session, keep the assigned account until it fails or runs out',
+        'settings.lruHint': 'New sessions, subagents, and the first request after switching models in a session are automatically placed on the least-recently-used ready key (built-in LRU, always on).',
         'settings.strategy.fill-first.short': 'Fill-first (default)',
         'settings.strategy.round-robin.short': 'Round-robin',
-        'settings.strategy.least-used.short': 'Least-used',
         'settings.defaultEffort': 'Default reasoning depth',
         'settings.effort.auto': 'Auto (omit; let Adaption decide)',
         'settings.effortHint': 'Auto sends no reasoning_effort; a manual level the model does not support falls back to that model\'s supported levels.',
@@ -274,6 +356,17 @@ window.__ModuleLoader__.load({
         'settings.contextWindowHint': 'Default 4096 (the largest allowed). Each model uses the smaller of its own maximum context and this value × 1024, and the effective size is shown after its name (e.g. 1M). If requests go through the bili proxy, keep its context declaration in sync.',
         'settings.saveContext': 'Save',
         'settings.saved': 'Saved',
+        'settings.smooth': 'Smooth requests (rate-limit protection, optional)',
+        'settings.smoothHint': 'Off by default. When on, caps concurrent streaming requests and spaces request starts by the given interval to reduce burst-triggered rate limits.',
+        'settings.smoothOn': 'On',
+        'settings.smoothOff': 'Off',
+        'settings.maxConcurrent': 'Max concurrent requests',
+        'settings.maxConcurrentHint': 'Only used while smooth requests is on; range 1–8.',
+        'settings.minInterval': 'Minimum request interval (ms)',
+        'settings.minIntervalHint': 'Only used while smooth requests is on: minimum gap between consecutive upstream request starts; range 0–5000.',
+        'settings.invalidConcurrency': 'Max concurrent must be an integer of at least 1',
+        'settings.invalidInterval': 'Request interval must be a number of milliseconds, at least 0',
+        'sharedLimit.banner': 'Several accounts were rate limited at once (likely IP / shared limit): rotation paused, auto-recovering in about {s}s.',
         'models.title': 'Model list',
         'models.refresh': 'Refresh models',
         'models.refreshing': 'Refreshing…',
@@ -307,6 +400,7 @@ window.__ModuleLoader__.load({
         'accounts.bulkImporting': 'Importing…',
         'accounts.bulkDone': 'Imported {n} accounts',
         'accounts.bulkSkipped': 'Skipped {n} (blank or duplicate)',
+        'accounts.bulkEmpty': 'No keys to import (one per line)',
         'accounts.showKeys': 'Show full keys',
         'accounts.hideKeys': 'Hide full keys',
         'probe.batch': 'Test all accounts',
@@ -314,6 +408,76 @@ window.__ModuleLoader__.load({
         'probe.batchModels': 'Test all models',
         'probe.batchDone': 'Last check finished: {n} targets',
         'probe.batchError': 'Check failed: ',
+        'proxy.title': 'Proxy node pool',
+        'proxy.hint': 'The subscription is fetched as sing-box JSON and cleaned down to its nodes (rules, groups and DNS are dropped). Each active API key uses one node: the fastest free usable node at binding time, rebound only when its node is lost.',
+        'proxy.alert': 'Not enough usable nodes',
+        'proxy.healthy': 'Enough usable nodes',
+        'proxy.usableNodes': 'usable nodes',
+        'proxy.activeApis': 'active APIs',
+        'proxy.missing': 'missing',
+        'proxy.subscription': 'Subscription',
+        'proxy.subscriptionPlaceholder': 'Subscription URL (sing-box format, https://…)',
+        'proxy.subscriptionSaved': 'Saved subscription: ',
+        'proxy.subscriptionUnset': 'No subscription URL yet',
+        'proxy.save': 'Save',
+        'proxy.saveAndFetch': 'Save & fetch',
+        'proxy.fetch': 'Fetch again',
+        'proxy.fetching': 'Fetching…',
+        'proxy.fetchedAt': 'Fetched',
+        'proxy.nodeCount': 'Nodes',
+        'proxy.checkInterval': 'Check interval (minutes)',
+        'proxy.core': 'Proxy core (sing-box)',
+        'proxy.coreStatus': 'Status',
+        'proxy.coreNotInstalled': 'Not installed',
+        'proxy.coreStopped': 'Stopped',
+        'proxy.coreStarting': 'Starting',
+        'proxy.coreRunning': 'Running',
+        'proxy.coreError': 'Error',
+        'proxy.install': 'Install core',
+        'proxy.installing': 'Installing…',
+        'proxy.start': 'Start',
+        'proxy.stop': 'Stop',
+        'proxy.restart': 'Restart',
+        'proxy.enabled': 'Enable proxy',
+        'proxy.nodes': 'Nodes (subscription order; disabled or invalid ones last)',
+        'proxy.test': 'Test speeds',
+        'proxy.testing': 'Testing',
+        'proxy.enableAll': 'Enable all',
+        'proxy.disableAll': 'Disable all',
+        'proxy.noNodes': 'No nodes yet — save a subscription and fetch it.',
+        'proxy.nodeName': 'Node',
+        'proxy.nodeType': 'Type',
+        'proxy.nodeLatency': 'Latency',
+        'proxy.nodeStatus': 'Status',
+        'proxy.nodeUsable': 'Usable',
+        'proxy.nodeInvalid': 'Invalid',
+        'proxy.nodeUntested': 'Untested',
+        'proxy.assignments': 'Active API assignments',
+        'proxy.direct': 'Direct (no usable node)',
+        'proxy.noAssignments': 'No active API keys.',
+        'proxy.corePath': 'Custom sing-box path (optional)',
+        'proxy.installHint': 'First use downloads sing-box (~30 MB) into the plugin data folder; if the download fails, point the core path at a local sing-box binary.',
+        'proxy.lastCheck': 'Last check',
+        'proxy.saveSettings': 'Save settings',
+        'proxy.fetchDone': 'Fetched: {n} nodes',
+        'proxy.tlsRepaired': 'Auto-fixed the TLS flag on {n} vmess node(s) (marked TLS in the subscription, but the server is plaintext ws)',
+        'proxy.searchPlaceholder': 'Search node name or type…',
+        'proxy.filter.all': 'All',
+        'proxy.filter.enabled': 'Enabled',
+        'proxy.filter.usable': 'Usable',
+        'proxy.filter.failed': 'Failed',
+        'proxy.filter.untested': 'Untested',
+        'proxy.filter.disabled': 'Disabled',
+        'proxy.selected': 'Selected',
+        'proxy.enableSelected': 'Enable selected',
+        'proxy.disableSelected': 'Disable selected',
+        'proxy.selectAll': 'Select visible',
+        'proxy.clearSelection': 'Clear selection',
+        'proxy.selectHint': 'Click a row to select; Shift for a range, Ctrl/⌘ to toggle; drag inside the list to box-select.',
+        'proxy.enableNode': 'Enable this node',
+        'proxy.selectionDone': 'Updated {n} node(s)',
+        'proxy.applying': 'Applying…',
+        'proxy.noMatch': 'No matching nodes.',
       },
     }
 
@@ -321,6 +485,16 @@ window.__ModuleLoader__.load({
       { id: 'accounts', label: 'tab.accounts' },
       { id: 'models', label: 'tab.models' },
       { id: 'settings', label: 'tab.settings' },
+      { id: 'proxy', label: 'tab.proxy' },
+    ]
+
+    const PROXY_FILTERS = [
+      { id: 'all' },
+      { id: 'enabled' },
+      { id: 'usable' },
+      { id: 'failed' },
+      { id: 'untested' },
+      { id: 'disabled' },
     ]
 
     function fallbackT(key) { return key }
@@ -345,12 +519,38 @@ window.__ModuleLoader__.load({
 .dsap-tab:hover:not(.dsap-tab--active){color:var(--dsw-alias-label-primary,#f9fafb)}
 .dsap-tab--active{color:var(--dsw-alias-label-primary,#f9fafb);border-bottom-color:var(--dsw-alias-brand-primary,#f9fafb)}
 .dsap-tab:focus-visible{outline:2px solid var(--dsw-alias-button-info-fill,#7aaaff);outline-offset:-2px;border-radius:6px}
+.dsap-alert{font-size:12px;line-height:1.5;color:var(--dsw-alias-state-error-primary,#ef4444);border:1px solid var(--dsw-alias-state-error-primary,#ef4444);border-radius:8px;padding:8px 10px}
+.dsap-node-wrap{position:relative}
+.dsap-marquee{position:absolute;border:1px solid var(--dsw-alias-button-info-fill,#7aaaff);background:color-mix(in srgb,var(--dsw-alias-button-info-fill,#7aaaff) 14%,transparent);border-radius:4px;pointer-events:none;z-index:5}
+.dsap-node-card{gap:8px}
+.dsap-node-tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+.dsap-filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.dsap-filter{appearance:none;font:inherit;font-size:11px;line-height:1.3;display:inline-flex;align-items:center;gap:5px;border:1px solid var(--dsw-alias-border-l2,#ffffff1f);background:transparent;color:var(--dsw-alias-label-secondary,#cfd3d6);border-radius:999px;padding:3px 9px;cursor:pointer;white-space:nowrap}
+.dsap-filter:hover{border-color:var(--dsw-alias-border-l1,#ffffff2e);color:var(--dsw-alias-label-primary,#f9fafb)}
+.dsap-filter--on{background:var(--dsw-alias-bg-layer-2,#2c2c2e);color:var(--dsw-alias-label-primary,#f9fafb);border-color:var(--dsw-alias-border-l1,#ffffff33);font-weight:600}
+.dsap-filter-count{font-variant-numeric:tabular-nums;opacity:.75;font-weight:500}
+.dsap-search{flex:1 1 160px;min-width:130px;max-width:260px;padding:5px 9px}
+.dsap-selectbar{justify-content:space-between}
+.dsap-selbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border-radius:8px;border:1px solid var(--dsw-alias-button-info-fill,#7aaaff);background:color-mix(in srgb,var(--dsw-alias-button-info-fill,#7aaaff) 8%,transparent)}
+.dsap-selcount{font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary,#f9fafb);margin-right:2px}
+.dsap-node{display:flex;align-items:center;gap:8px;border:1px solid var(--dsw-alias-border-l2,#ffffff14);background:var(--dsw-alias-bg-layer-2,#2c2c2e);border-radius:8px;padding:6px 9px;font-size:12px;cursor:pointer}
+.dsap-node:hover{border-color:var(--dsw-alias-border-l1,#ffffff2e)}
+.dsap-node--off{opacity:.55}
+.dsap-node--sel{outline:2px solid var(--dsw-alias-button-info-fill,#7aaaff);outline-offset:-2px;background:color-mix(in srgb,var(--dsw-alias-button-info-fill,#7aaaff) 10%,var(--dsw-alias-bg-layer-2,#2c2c2e))}
+.dsap-node input[type=checkbox]{accent-color:var(--dsw-alias-brand-primary,#2563eb);flex:0 0 auto;cursor:pointer;margin:0}
+.dsap-node-name{flex:1 1 180px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsap-type{flex:0 0 auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;text-transform:uppercase;letter-spacing:.03em;color:var(--dsw-alias-label-tertiary,#adb2b8);border:1px solid var(--dsw-alias-border-l2,#ffffff1f);border-radius:999px;padding:1px 7px;line-height:1.6}
+.dsap-latency{font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary,#cfd3d6);min-width:56px;text-align:right}
+.dsap-node-list{display:flex;flex-direction:column;gap:4px;max-height:460px;overflow-y:auto;user-select:none;padding:2px}
 .dsap-panel{display:flex;flex-direction:column;gap:12px;min-width:0}
 .dsap-card{border:1px solid var(--dsw-alias-border-l2,#ffffff1f);background:var(--dsw-alias-bg-layer-1,#232324);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:10px;min-width:0}
 .dsap-card-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 .dsap-card-title{font-size:14px;font-weight:600;line-height:20px}
 .dsap-hint{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary,#adb2b8)}
 .dsap-notice{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#cfd3d6);border:1px solid var(--dsw-alias-border-l1,#ffffff0f);border-radius:8px;padding:8px 10px;background:var(--dsw-alias-bg-layer-2,#2c2c2e)}
+.dsap-notice--warn{color:var(--dsw-alias-state-warn-primary,#f59e0b);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 45%,transparent);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 8%,var(--dsw-alias-bg-layer-2,#2c2c2e))}
+.dsap-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-primary,#f9fafb);cursor:pointer;user-select:none}
+.dsap-check input[type=checkbox]{accent-color:var(--dsw-alias-brand-primary,#f9fafb);width:14px;height:14px;margin:0}
 .dsap-error{font-size:12px;line-height:1.5;color:var(--dsw-alias-state-error-primary,#f25a5a);word-break:break-word}
 .dsap-ok{font-size:12px;line-height:1.5;color:var(--dsw-alias-state-success-primary,#22c55e);word-break:break-word}
 .dsap-btn{appearance:none;font:inherit;border:1px solid var(--dsw-alias-border-l2,#ffffff1f);background:var(--dsw-alias-bg-layer-2,#2c2c2e);color:var(--dsw-alias-label-primary,#f9fafb);border-radius:8px;padding:6px 12px;font-size:12px;line-height:1.25;cursor:pointer;white-space:nowrap}
@@ -670,6 +870,376 @@ window.__ModuleLoader__.load({
 
     /* ------------------------------------------------------------- panel */
 
+    /* ------------------------------------------------------------ proxy tab */
+
+    function ProxyPanel(props) {
+      const t = props.t
+      const [status, setStatus] = React.useState(props.status || null)
+      const [error, setError] = React.useState('')
+      const [notice, setNotice] = React.useState('')
+      const [busy, setBusy] = React.useState('')
+      const [url, setUrl] = React.useState('')
+      const [intervalText, setIntervalText] = React.useState('')
+      const [corePath, setCorePath] = React.useState('')
+      const [query, setQuery] = React.useState('')
+      const [filter, setFilter] = React.useState('all')
+      const [selected, setSelected] = React.useState({})
+      const [marquee, setMarquee] = React.useState(null)
+      const listRef = React.useRef(null)
+      const wrapRef = React.useRef(null)
+      const suppressClickRef = React.useRef(false)
+      const anchorRef = React.useRef(null)
+      const [, setTick] = React.useState(0)
+
+      const refresh = React.useCallback(async () => {
+        try { const next = await loadStatus(); if (next && next.ok) { setStatus(next); setError('') } } catch (e) { /* keep last */ }
+      }, [])
+
+      React.useEffect(() => {
+        let disposed = false
+        const timer = setInterval(() => { if (!disposed) refresh() }, 2500)
+        const ticker = setInterval(() => { if (!disposed) setTick((v) => (v + 1) % 100000) }, 1000)
+        return () => { disposed = true; clearInterval(timer); clearInterval(ticker) }
+      }, [refresh])
+
+      const proxy = (status && status.proxy) || null
+      React.useEffect(() => {
+        if (proxy && intervalText === '') setIntervalText(String(proxy.checkMinutes || 10))
+      }, [proxy, intervalText])
+
+      const run = React.useCallback(async (key, payload) => {
+        setBusy(key); setError('')
+        try {
+          const response = await postAction(payload)
+          if (response && response.status && response.status.ok) setStatus(response.status)
+          if (response && response.ok === false) { setError(response.error || t('error.action')); return null }
+          return response
+        } catch (e) {
+          setError(t('error.action') + (e && e.message ? e.message : String(e)))
+          return null
+        } finally { setBusy('') }
+      }, [t])
+
+      const runFetch = React.useCallback(async () => {
+        const response = await run('fetch', { action: 'proxy.refresh' })
+        if (response && response.result) {
+          const result = response.result
+          const repaired = Number(result.tlsRepaired) || 0
+          setNotice(fillVars(t('proxy.fetchDone'), { n: result.nodes ?? 0 }) + (repaired > 0 ? ' · ' + fillVars(t('proxy.tlsRepaired'), { n: repaired }) : ''))
+        }
+        return response
+      }, [run, t])
+
+      if (!proxy) return h('div', { className: 'dsap-card' }, h('div', { className: 'dsap-hint' }, t('loading')))
+
+      const nodes = proxy.nodes || EMPTY
+      const assignments = proxy.assignments || EMPTY
+      const core = proxy.core || {}
+      const sub = proxy.subscription || {}
+      const testing = proxy.testing || {}
+      const installing = proxy.installing || {}
+      const alert = proxy.alert
+      const coreStatusText = { not_installed: t('proxy.coreNotInstalled'), stopped: t('proxy.coreStopped'), starting: t('proxy.coreStarting'), running: t('proxy.coreRunning'), error: t('proxy.coreError') }[core.status] || core.status || '—'
+      const coreTone = core.status === 'running' ? 'ok' : core.status === 'error' ? 'err' : 'warn'
+      const saveSettings = (extra) => {
+        const minutes = Number(intervalText)
+        if (!Number.isFinite(minutes) || minutes <= 0) { setError(t('proxy.checkInterval')); return Promise.resolve(null) }
+        return run('settings', Object.assign({ action: 'proxy.save', checkMinutes: minutes, corePath }, extra || {}))
+      }
+      const counts = {
+        all: nodes.length,
+        enabled: nodes.filter((n) => n.enabled === true).length,
+        usable: nodes.filter((n) => n.enabled === true && n.ok === true).length,
+        failed: nodes.filter((n) => n.enabled === true && n.ok === false).length,
+        untested: nodes.filter((n) => n.enabled === true && n.ok === null).length,
+        disabled: nodes.filter((n) => n.enabled !== true).length,
+      }
+      const keyword = query.trim().toLowerCase()
+      const visible = nodes.filter((node) => {
+        if (keyword !== '' && !(String(node.name) + ' ' + String(node.type)).toLowerCase().includes(keyword)) return false
+        if (filter === 'enabled') return node.enabled === true
+        if (filter === 'usable') return node.enabled === true && node.ok === true
+        if (filter === 'failed') return node.enabled === true && node.ok === false
+        if (filter === 'untested') return node.enabled === true && node.ok === null
+        if (filter === 'disabled') return node.enabled !== true
+        return true
+      })
+      const selectedIds = Object.keys(selected)
+      const selectMany = (ids) => {
+        const next = {}
+        for (const id of ids) next[id] = true
+        setSelected(next)
+        anchorRef.current = ids.length > 0 ? ids[ids.length - 1] : null
+      }
+      const applySelection = async (enabled) => {
+        const ids = Object.keys(selected)
+        if (ids.length === 0) return
+        const response = await run(enabled ? 'sel-on' : 'sel-off', { action: 'proxy.setNodes', nodeIds: ids, enabled })
+        if (response && response.ok !== false) setNotice(fillVars(t('proxy.selectionDone'), { n: (response.result && response.result.changed) || 0 }))
+      }
+      const handleListClick = (event) => {
+        if (suppressClickRef.current) return
+        const target = event.target
+        if (target && target.closest && target.closest('input,button,a,label,select')) return
+        const rowEl = target && target.closest ? target.closest('[data-node-id]') : null
+        if (!rowEl) { setSelected({}); anchorRef.current = null; return }
+        const id = rowEl.getAttribute('data-node-id')
+        const order = listRef.current ? Array.from(listRef.current.querySelectorAll('[data-node-id]')).map((el) => el.getAttribute('data-node-id')) : [id]
+        if (event.shiftKey && anchorRef.current) {
+          const from = order.indexOf(anchorRef.current)
+          const to = order.indexOf(id)
+          if (from >= 0 && to >= 0) {
+            const lo = Math.min(from, to)
+            const hi = Math.max(from, to)
+            setSelected((prev) => {
+              const next = Object.assign({}, prev)
+              for (let i = lo; i <= hi; i++) next[order[i]] = true
+              return next
+            })
+            return
+          }
+        }
+        if (event.ctrlKey || event.metaKey) {
+          setSelected((prev) => {
+            const next = Object.assign({}, prev)
+            if (next[id]) delete next[id]
+            else next[id] = true
+            return next
+          })
+          anchorRef.current = id
+          return
+        }
+        setSelected({ [id]: true })
+        anchorRef.current = id
+      }
+      const handleListPointerDown = (event) => {
+        if (event.button !== undefined && event.button !== 0) return
+        const target = event.target
+        if (target && target.closest && target.closest('input,button,a,label,select')) return
+        const wrap = wrapRef.current
+        if (!wrap) return
+        const rect = wrap.getBoundingClientRect()
+        const startX = event.clientX - rect.left
+        const startY = event.clientY - rect.top
+        const additive = event.ctrlKey || event.metaKey
+        const baseSelection = additive ? Object.assign({}, selected) : {}
+        let moved = false
+        const onMove = (ev) => {
+          const dx = ev.clientX - rect.left - startX
+          const dy = ev.clientY - rect.top - startY
+          if (!moved && Math.abs(dx) < 5 && Math.abs(dy) < 5) return
+          moved = true
+          try { ev.preventDefault() } catch { /* ignore */ }
+          const left = Math.max(0, Math.min(startX, startX + dx))
+          const right = Math.max(0, Math.min(rect.width, Math.max(startX, startX + dx)))
+          const top = Math.max(0, Math.min(startY, startY + dy))
+          const bottom = Math.max(0, Math.min(rect.height, Math.max(startY, startY + dy)))
+          setMarquee({ left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) })
+          const next = Object.assign({}, baseSelection)
+          const list = listRef.current
+          if (list) {
+            for (const el of list.querySelectorAll('[data-node-id]')) {
+              const r = el.getBoundingClientRect()
+              const rl = r.left - rect.left
+              const rt = r.top - rect.top
+              if (rl < right && rl + r.width > left && rt < bottom && rt + r.height > top) next[el.getAttribute('data-node-id')] = true
+            }
+          }
+          setSelected(next)
+        }
+        const onUp = () => {
+          window.removeEventListener('pointermove', onMove)
+          window.removeEventListener('pointerup', onUp)
+          window.removeEventListener('pointercancel', onUp)
+          setMarquee(null)
+          if (moved) {
+            suppressClickRef.current = true
+            setTimeout(() => { suppressClickRef.current = false }, 0)
+          }
+        }
+        window.addEventListener('pointermove', onMove)
+        window.addEventListener('pointerup', onUp)
+        window.addEventListener('pointercancel', onUp)
+      }
+
+      return h('div', { className: 'dsap-proxy' },
+        h('section', { className: 'dsap-card' },
+          h('div', { className: 'dsap-card-title' }, t('proxy.title')),
+          h('div', { className: 'dsap-hint' }, t('proxy.hint')),
+          error ? h('div', { className: 'dsap-error' }, error) : null,
+          notice ? h('div', { className: 'dsap-ok' }, notice) : null,
+          alert
+            ? h('div', { className: 'dsap-alert' }, t('proxy.alert') + ' · ' + t('proxy.usableNodes') + ' ' + alert.usableNodes + ' < ' + t('proxy.activeApis') + ' ' + alert.activeApis + '（' + t('proxy.missing') + ' ' + alert.missing + '）')
+            : proxy.enabled ? h('div', { className: 'dsap-ok' }, t('proxy.healthy')) : null,
+          h('div', { className: 'dsap-row' },
+            h('span', { className: 'dsap-meta' }, t('proxy.subscription') + '：' + (sub.set ? t('proxy.subscriptionSaved') + sub.host : t('proxy.subscriptionUnset'))),
+          ),
+          sub.fetchedAt ? h('div', { className: 'dsap-hint' }, t('proxy.fetchedAt') + '：' + formatTime(sub.fetchedAt) + ' · ' + t('proxy.nodeCount') + ' ' + sub.nodeCount) : null,
+          sub.tlsRepaired > 0 ? h('div', { className: 'dsap-hint' }, fillVars(t('proxy.tlsRepaired'), { n: sub.tlsRepaired })) : null,
+          sub.error ? h('div', { className: 'dsap-error' }, sub.error) : null,
+          h('div', { className: 'dsap-form' },
+            h('input', {
+              className: 'dsap-input',
+              type: 'password',
+              autoComplete: 'off',
+              placeholder: t('proxy.subscriptionPlaceholder'),
+              value: url,
+              disabled: Boolean(busy),
+              onChange: (e) => setUrl(e.target.value),
+            }),
+            h('button', {
+              className: 'dsap-btn dsap-btn--primary',
+              type: 'button',
+              disabled: Boolean(busy) || url.trim() === '',
+              onClick: async () => {
+                setNotice('')
+                const saved = await run('save', { action: 'proxy.save', subscriptionUrl: url.trim() })
+                if (saved) { setUrl(''); await runFetch() }
+              },
+            }, busy === 'save' || busy === 'fetch' ? t('proxy.fetching') : t('proxy.saveAndFetch')),
+            sub.set ? h('button', {
+              className: 'dsap-btn',
+              type: 'button',
+              disabled: Boolean(busy),
+              onClick: () => { setNotice(''); runFetch() },
+            }, t('proxy.fetch')) : null,
+          ),
+          h('div', { className: 'dsap-row' },
+            h('label', { className: 'dsap-meta', style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: proxy.enabled === true,
+                disabled: Boolean(busy),
+                onChange: (e) => run('enabled', { action: 'proxy.save', enabled: e.target.checked }),
+              }),
+              t('proxy.enabled'),
+            ),
+            h('span', { className: 'dsap-meta' }, t('proxy.checkInterval')),
+            h('input', {
+              className: 'dsap-input',
+              type: 'number',
+              min: 1,
+              step: 1,
+              style: { width: '80px' },
+              value: intervalText,
+              disabled: Boolean(busy),
+              onChange: (e) => setIntervalText(e.target.value),
+            }),
+            h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: () => saveSettings() }, t('proxy.saveSettings')),
+          ),
+          h('div', { className: 'dsap-row' },
+            h('span', { className: 'dsap-meta' }, t('proxy.corePath')),
+            h('input', {
+              className: 'dsap-input',
+              type: 'text',
+              placeholder: 'C:\\…\\sing-box.exe',
+              style: { flex: '1 1 220px' },
+              value: corePath,
+              disabled: Boolean(busy),
+              onChange: (e) => setCorePath(e.target.value),
+            }),
+            h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: () => saveSettings() }, t('proxy.save')),
+          ),
+          h('div', { className: 'dsap-hint' }, t('proxy.installHint')),
+        ),
+
+        h('section', { className: 'dsap-card' },
+          h('div', { className: 'dsap-card-head' },
+            h('div', { className: 'dsap-card-title' }, t('proxy.core')),
+            h('span', { className: 'dsap-badge dsap-badge--' + coreTone }, coreStatusText + (core.version ? ' · ' + core.version : '')),
+          ),
+          core.lastError ? h('div', { className: 'dsap-error' }, core.lastError) : null,
+          installing.running ? h('div', { className: 'dsap-hint' }, installing.message || t('proxy.installing')) : null,
+          h('div', { className: 'dsap-row' },
+            h('button', { className: 'dsap-btn', type: 'button', disabled: Boolean(busy), onClick: () => run('install', { action: 'proxy.installCore' }) }, installing.running ? t('proxy.installing') : t('proxy.install')),
+            h('button', { className: 'dsap-btn', type: 'button', disabled: Boolean(busy) || !proxy.enabled, onClick: () => run('restart', { action: 'proxy.restart' }) }, t('proxy.restart')),
+            h('button', { className: 'dsap-btn', type: 'button', disabled: Boolean(busy), onClick: () => run('stop', { action: 'proxy.stop' }) }, t('proxy.stop')),
+          ),
+        ),
+
+        h('section', { className: 'dsap-card dsap-node-card' },
+          h('div', { className: 'dsap-card-head' },
+            h('div', { className: 'dsap-card-title' }, t('proxy.nodes') + ' · ' + counts.enabled + '/' + counts.all),
+            h('div', { className: 'dsap-row' },
+              testing.running ? h('span', { className: 'dsap-hint' }, t('proxy.testing') + ' ' + testing.done + '/' + testing.total + '…') : null,
+              h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || testing.running || !proxy.enabled || core.status !== 'running', onClick: () => run('test', { action: 'proxy.test' }) }, t('proxy.test')),
+              h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || nodes.length === 0, onClick: () => run('enableAll', { action: 'proxy.enableAll' }) }, t('proxy.enableAll')),
+              h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || nodes.length === 0, onClick: () => run('disableAll', { action: 'proxy.disableAll' }) }, t('proxy.disableAll')),
+            ),
+          ),
+          h('div', { className: 'dsap-node-tools' },
+            h('div', { className: 'dsap-filters' }, PROXY_FILTERS.map((item) => h('button', {
+              key: item.id,
+              type: 'button',
+              className: 'dsap-filter' + (filter === item.id ? ' dsap-filter--on' : ''),
+              onClick: () => setFilter(item.id),
+            }, h('span', { className: 'dsap-filter-label' }, t('proxy.filter.' + item.id)), h('span', { className: 'dsap-filter-count' }, String(counts[item.id]))))),
+            h('input', {
+              className: 'dsap-input dsap-search',
+              type: 'search',
+              placeholder: t('proxy.searchPlaceholder'),
+              value: query,
+              onChange: (e) => setQuery(e.target.value),
+            }),
+          ),
+          selectedIds.length > 0
+            ? h('div', { className: 'dsap-selbar' },
+                h('span', { className: 'dsap-selcount' }, t('proxy.selected') + ' ' + selectedIds.length),
+                h('button', { className: 'dsap-btn dsap-btn--small dsap-btn--primary', type: 'button', disabled: Boolean(busy), onClick: () => applySelection(true) }, busy === 'sel-on' ? t('proxy.applying') : t('proxy.enableSelected')),
+                h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: () => applySelection(false) }, busy === 'sel-off' ? t('proxy.applying') : t('proxy.disableSelected')),
+                h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || visible.length === 0, onClick: () => selectMany(visible.map((n) => n.id)) }, t('proxy.selectAll')),
+                h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: () => { setSelected({}); anchorRef.current = null } }, t('proxy.clearSelection')),
+              )
+            : h('div', { className: 'dsap-row dsap-selectbar' },
+                h('span', { className: 'dsap-hint' }, t('proxy.selectHint')),
+                h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || visible.length === 0, onClick: () => selectMany(visible.map((n) => n.id)) }, t('proxy.selectAll')),
+              ),
+          proxy.checkedAt ? h('div', { className: 'dsap-hint' }, t('proxy.lastCheck') + '：' + formatTime(proxy.checkedAt)) : null,
+          nodes.length === 0
+            ? h('div', { className: 'dsap-empty' }, t('proxy.noNodes'))
+            : h('div', { className: 'dsap-node-wrap', ref: wrapRef },
+                h('div', {
+                  className: 'dsap-node-list',
+                  ref: listRef,
+                  onClick: handleListClick,
+                  onPointerDown: handleListPointerDown,
+                }, visible.length === 0
+                  ? h('div', { className: 'dsap-empty' }, t('proxy.noMatch'))
+                  : visible.map((node) => {
+                      const stateText = node.enabled ? (node.ok === true ? t('proxy.nodeUsable') : node.ok === false ? t('proxy.nodeInvalid') : t('proxy.nodeUntested')) : '—'
+                      const tone = node.enabled && node.ok === true ? 'ok' : node.enabled && node.ok === false ? 'err' : 'warn'
+                      return h('div', {
+                        key: node.id,
+                        'data-node-id': node.id,
+                        className: 'dsap-node' + (node.enabled ? '' : ' dsap-node--off') + (selected[node.id] ? ' dsap-node--sel' : ''),
+                      },
+                        h('input', {
+                          type: 'checkbox',
+                          title: t('proxy.enableNode'),
+                          'aria-label': node.name,
+                          checked: node.enabled === true,
+                          disabled: Boolean(busy),
+                          onChange: (e) => run('node-' + node.id, { action: 'proxy.toggleNode', nodeId: node.id, enabled: e.target.checked }),
+                        }),
+                        h('span', { className: 'dsap-node-name', title: node.name }, node.name),
+                        h('span', { className: 'dsap-type' }, node.type),
+                        h('span', { className: 'dsap-latency' }, node.enabled && node.ok === true && typeof node.latencyMs === 'number' ? node.latencyMs + ' ms' : '—'),
+                        h('span', { className: 'dsap-badge dsap-badge--' + tone }, stateText),
+                      )
+                    })),
+                marquee ? h('div', { className: 'dsap-marquee', style: { left: marquee.left + 'px', top: marquee.top + 'px', width: marquee.width + 'px', height: marquee.height + 'px' } }) : null,
+              ),
+        ),
+
+        h('section', { className: 'dsap-card' },
+          h('div', { className: 'dsap-card-title' }, t('proxy.assignments')),
+          assignments.length === 0
+            ? h('div', { className: 'dsap-empty' }, t('proxy.noAssignments'))
+            : h('div', { className: 'dsap-chips' }, assignments.map((a) => h('span', { key: a.accountId, className: 'dsap-chip' }, a.accountName + ' → ' + (a.direct ? t('proxy.direct') : a.nodeName + (typeof a.latencyMs === 'number' ? ' · ' + a.latencyMs + ' ms' : ''))))),
+        ),
+      )
+    }
+
     function AdaptionPanel(props) {
       const t = typeof props?.t === 'function' ? props.t : fallbackT
       const [tab, setTab] = React.useState('accounts')
@@ -683,6 +1253,8 @@ window.__ModuleLoader__.load({
       const [form, setForm] = React.useState({ name: '', apiKey: '', topUp: '' })
       const [cooldown, setCooldown] = React.useState('30')
       const [contextK, setContextK] = React.useState(String(DEFAULT_CONTEXT_K))
+      const [maxConcurrent, setMaxConcurrent] = React.useState('2')
+      const [minInterval, setMinInterval] = React.useState('300')
       const [probeModel, setProbeModel] = React.useState('')
       const [probes, setProbes] = React.useState({})
       const [bulkText, setBulkText] = React.useState('')
@@ -721,7 +1293,7 @@ window.__ModuleLoader__.load({
 
       const models = (status && status.models) || EMPTY
       const accounts = (status && status.accounts) || EMPTY
-      const settings = (status && status.settings) || { strategy: 'fill-first', defaultEffort: 'auto', quotaCooldownMinutes: 30, contextWindowK: DEFAULT_CONTEXT_K }
+      const settings = (status && status.settings) || { strategy: 'fill-first', defaultEffort: 'auto', quotaCooldownMinutes: 30, contextWindowK: DEFAULT_CONTEXT_K, smoothRequests: false, maxConcurrent: 2, minIntervalMs: 300 }
       const batch = (status && status.probe) || null
       const batchRunning = Boolean(batch && batch.running)
       const activeAccount = accounts.find((a) => a.id === (status && status.activeAccountId)) || null
@@ -739,6 +1311,14 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         setContextK(String(settings.contextWindowK ?? DEFAULT_CONTEXT_K))
       }, [settings.contextWindowK])
+
+      React.useEffect(() => {
+        setMaxConcurrent(String(settings.maxConcurrent ?? 2))
+      }, [settings.maxConcurrent])
+
+      React.useEffect(() => {
+        setMinInterval(String(settings.minIntervalMs ?? 300))
+      }, [settings.minIntervalMs])
 
       React.useEffect(() => {
         if (models.length === 0) {
@@ -914,12 +1494,26 @@ window.__ModuleLoader__.load({
       const submitBulk = async (event) => {
         if (event && event.preventDefault) event.preventDefault()
         setNotice('')
-        const response = await runAction('addBulk', { action: 'addBulk', items: bulkText })
+        const seen = new Set()
+        const items = []
+        let duplicated = 0
+        for (const line of String(bulkText).split(/\r?\n/u)) {
+          const apiKey = line.trim()
+          if (apiKey === '') continue
+          if (seen.has(apiKey)) { duplicated++; continue }
+          seen.add(apiKey)
+          items.push({ apiKey })
+        }
+        if (items.length === 0) { setError(t('accounts.bulkEmpty')); return }
+        const response = await runAction('addBulk', { action: 'addBulk', items })
         const result = response && response.result
         if (result) {
           const added = (result.added || []).length
-          const skipped = (result.skipped || []).length
-          setNotice(fillVars(t('accounts.bulkDone'), { n: added }) + (skipped > 0 ? ' · ' + fillVars(t('accounts.bulkSkipped'), { n: skipped }) : ''))
+          const skipped = (result.skipped || []).length + duplicated
+          let message = fillVars(t('accounts.bulkDone'), { n: added }) + (skipped > 0 ? ' · ' + fillVars(t('accounts.bulkSkipped'), { n: skipped }) : '')
+          const reasons = (result.skipped || []).slice(0, 3)
+          if (reasons.length > 0) message += ' · ' + reasons.join('；')
+          setNotice(message)
           if (added > 0) setBulkText('')
         }
       }
@@ -1161,7 +1755,7 @@ window.__ModuleLoader__.load({
       const settingsPanel = h('div', { className: 'dsap-panel' },
         h('section', { className: 'dsap-card' },
           h('div', { className: 'dsap-card-title' }, t('settings.title')),
-          setRow('strategy', t('settings.strategy'), t('settings.strategy.' + settings.strategy),
+          setRow('strategy', t('settings.strategy'), t('settings.strategy.' + settings.strategy) + ' ' + t('settings.lruHint'),
             h('select', {
               className: 'dsap-select',
               value: settings.strategy,
@@ -1170,7 +1764,6 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: 'fill-first' }, t('settings.strategy.fill-first.short')),
               h('option', { value: 'round-robin' }, t('settings.strategy.round-robin.short')),
-              h('option', { value: 'least-used' }, t('settings.strategy.least-used.short')),
             ),
           ),
           setRow('effort', t('settings.defaultEffort'), t('settings.effortHint'),
@@ -1235,12 +1828,80 @@ window.__ModuleLoader__.load({
               }, t('settings.saveContext')),
             ],
           ),
+          setRow('smooth', t('settings.smooth'), t('settings.smoothHint'),
+            h('label', { className: 'dsap-check' },
+              h('input', {
+                type: 'checkbox',
+                checked: settings.smoothRequests === true,
+                disabled: Boolean(busy),
+                onChange: (e) => { setNotice(''); saveSettings({ smoothRequests: e.target.checked === true }, 'smooth') },
+              }),
+              h('span', null, settings.smoothRequests === true ? t('settings.smoothOn') : t('settings.smoothOff')),
+            ),
+          ),
+          setRow('concurrency', t('settings.maxConcurrent'), t('settings.maxConcurrentHint'),
+            [
+              h('input', {
+                key: 'input',
+                className: 'dsap-input dsap-num',
+                type: 'number',
+                min: 1,
+                max: 8,
+                step: 1,
+                value: maxConcurrent,
+                disabled: Boolean(busy) || settings.smoothRequests !== true,
+                onChange: (e) => setMaxConcurrent(e.target.value),
+              }),
+              h('button', {
+                key: 'save',
+                className: 'dsap-btn dsap-btn--small',
+                type: 'button',
+                disabled: Boolean(busy) || settings.smoothRequests !== true,
+                onClick: () => {
+                  const value = Number(maxConcurrent)
+                  if (!Number.isFinite(value) || value < 1) { setError(t('settings.invalidConcurrency')); return }
+                  saveSettings({ maxConcurrent: Math.floor(value) }, 'settings')
+                },
+              }, t('settings.save')),
+            ],
+          ),
+          setRow('interval', t('settings.minInterval'), t('settings.minIntervalHint'),
+            [
+              h('input', {
+                key: 'input',
+                className: 'dsap-input dsap-num',
+                type: 'number',
+                min: 0,
+                max: 5000,
+                step: 50,
+                value: minInterval,
+                disabled: Boolean(busy) || settings.smoothRequests !== true,
+                onChange: (e) => setMinInterval(e.target.value),
+              }),
+              h('button', {
+                key: 'save',
+                className: 'dsap-btn dsap-btn--small',
+                type: 'button',
+                disabled: Boolean(busy) || settings.smoothRequests !== true,
+                onClick: () => {
+                  const value = Number(minInterval)
+                  if (!Number.isFinite(value) || value < 0) { setError(t('settings.invalidInterval')); return }
+                  saveSettings({ minIntervalMs: Math.floor(value) }, 'settings')
+                },
+              }, t('settings.save')),
+            ],
+          ),
         ),
         h('div', { className: 'dsap-notice' }, t('banner.usage'), h('br'), t('banner.storage')),
       )
 
+      const sharedLimit = status && status.sharedLimit
+      const sharedSeconds = sharedLimit && sharedLimit.active && sharedLimit.until
+        ? Math.max(1, Math.ceil((sharedLimit.until - Date.now()) / 1000))
+        : 0
       const content = tab === 'models' ? modelsPanel
         : tab === 'settings' ? settingsPanel
+        : tab === 'proxy' ? h(ProxyPanel, { status, t })
         : accountsPanel
 
       return h('div', { className: 'dsap-page' },
@@ -1266,6 +1927,7 @@ window.__ModuleLoader__.load({
         ),
         error ? h('div', { className: 'dsap-error' }, error) : null,
         notice ? h('div', { className: 'dsap-ok' }, notice) : null,
+        sharedSeconds > 0 ? h('div', { className: 'dsap-notice dsap-notice--warn' }, fillVars(t('sharedLimit.banner'), { s: sharedSeconds })) : null,
         content,
       )
     }

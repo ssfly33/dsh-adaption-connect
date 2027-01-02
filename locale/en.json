@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Adaption Pool",
-    "description": "Adds Adaption hosted models to DeepSeek Harness behind one provider. Pool several Adaption API keys with automatic quota/rate-limit failover, pick reasoning effort per request, and manage accounts, usage estimates and models from a settings page."
+    "description": "Adds Adaption hosted models to DeepSeek Harness behind one provider. Pool several Adaption API keys with automatic quota/rate-limit failover, pick reasoning effort per request, manage accounts, usage estimates and models from a settings page, and optionally route each account through its own sing-box proxy node."
   }
 }

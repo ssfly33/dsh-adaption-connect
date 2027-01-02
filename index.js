@@ -25,6 +25,7 @@ import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.l
 import { LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import z from '@deepseek-ai/schemastery'
+import { ProxyPool } from './proxy.js'
 
 export const name = 'dsh-adaption-connect'
 export const inject = ['llm', 'settings']
@@ -126,10 +127,17 @@ const POOL_RETRYABLE_CODES = ['AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'S
 // of backing off for the full per-account cooldown — or giving up because the
 // per-account wait exceeds the runtime's maxDelayMs.
 const SURFACE_RETRY_AFTER_CAP_MS = 1500
-// Session affinity: how long a session→account binding is kept, and the window
-// used to count "recent requests" for the least-used strategy.
+// Shared (IP-level) rate-limit guard: several distinct keys hitting 429 inside
+// one short window means rotating keys will not help — pause the pool instead
+// of hammering every account. The breaker clears on expiry or on any success.
+const SHARED_LIMIT_WINDOW_MS = 20000
+const SHARED_LIMIT_BASE_MS = 45000
+const SHARED_LIMIT_MIN_MS = 15000
+const SHARED_LIMIT_MAX_MS = 120000
+// Session affinity: how long a conversation→account binding is kept. Load
+// balancing is built in: new sessions and subagents are placed on the
+// least-recently-used ready account (never-used keys first).
 const AFFINITY_TTL_MS = 24 * 60 * 60 * 1000
-const RECENT_WINDOW_MS = 60000
 
 const IMAGE_BUDGETS = {
   maxRequestImages: 1e6,
@@ -177,17 +185,29 @@ const catalogModelSchema = z.object({
 /** Plugin configuration kept in DSH settings (profile cordis.patch.yml). */
 export const Config = z.object({
   accounts: asVolatile(z.array(accountSchema).default([]).description('Adaption API key pool. Order is the failover order (drag to reorder in Settings → Adaption).')),
-  strategy: asVolatile(z.union([z.const('fill-first'), z.const('round-robin'), z.const('least-used')]).default('fill-first').description('Account selection: fill-first uses the first account until it is exhausted or fails; round-robin advances after each successful request; least-used picks the account with the fewest requests in the last 60s (ties: lower estimated credits, then pool order).')),
+  strategy: asVolatile(z.union([z.const('fill-first'), z.const('round-robin')]).default('fill-first').description('Account selection inside a session: fill-first uses the bound account until it is exhausted or fails; round-robin advances after each successful request. New sessions and subagents are always placed on the least-recently-used ready account. A legacy stored value least-used is migrated to round-robin.')),
   defaultEffort: asVolatile(z.union([z.const('auto'), ...EFFORTS.map((id) => z.const(id))]).default('auto').description('Default reasoning depth for Adaption models; auto omits it and lets Adaption decide.')),
   quotaCooldownMinutes: asVolatile(z.number().min(1).max(1440).default(30).description('Minutes an account is skipped after its credits are exhausted (402/quota error).')),
   contextWindowK: asVolatile(z.number().min(1).max(MAX_CONTEXT_WINDOW_K).default(DEFAULT_CONTEXT_WINDOW_K).description('Context size reported for Adaption models, in K tokens (default 4096, the largest allowed: every model uses its own maximum). Capped per model at the maximum the model accepts.')),
   models: asVolatile(z.array(catalogModelSchema).default([]).description('Model catalog last fetched from Adaption /models?type=hosted. Empty means the built-in list.')),
+  proxyEnabled: asVolatile(z.boolean().default(false).description('Send Adaption API requests through the proxy node pool (one node per active account).')),
+  proxySubscriptionUrl: asVolatile(z.string().role('secret').default('').description('Sing-box subscription URL for the proxy node pool.')),
+  proxyCheckMinutes: asVolatile(z.number().min(1).max(1440).default(10).description('Minutes between health checks of the enabled proxy nodes.')),
+  proxyCorePath: asVolatile(z.string().default('').description('Optional path to an existing sing-box binary; empty downloads the pinned release into the plugin state folder.')),
+  smoothRequests: asVolatile(z.boolean().default(false).description('Optional throttle: cap concurrent streaming requests and space request starts apart to avoid burst-triggered rate limits.')),
+  maxConcurrent: asVolatile(z.number().min(1).max(8).default(2).description('Maximum concurrent streaming requests while smoothRequests is on.')),
+  minIntervalMs: asVolatile(z.number().min(0).max(5000).default(300).description('Minimum gap in milliseconds between request starts while smoothRequests is on.')),
 })
 
 /* ---------------------------------------------------------------- helpers */
 
 function num(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/** LRU placement key: newest of claim / successful use / failed attempt time. */
+function lruTimestampOf(health) {
+  return Math.max(num(health?.lastAssignedAt), num(health?.lastUsedAt), num(health?.lastFailureAt))
 }
 
 function round6(value) {
@@ -250,6 +270,7 @@ function freshHealth() {
     lastCheckAt: 0,
     lastLatencyMs: null,
     lastUsedAt: 0,
+    lastAssignedAt: 0,
   }
 }
 
@@ -269,6 +290,7 @@ function normalizeHealth(raw) {
   health.lastSuccessAt = num(health.lastSuccessAt)
   health.lastCheckAt = num(health.lastCheckAt)
   health.lastUsedAt = num(health.lastUsedAt)
+  health.lastAssignedAt = num(health.lastAssignedAt)
   health.lastLatencyMs = typeof health.lastLatencyMs === 'number' && Number.isFinite(health.lastLatencyMs) ? health.lastLatencyMs : null
   if (typeof health.state !== 'string' || health.state === '') health.state = 'ok'
   return health
@@ -300,6 +322,8 @@ function normalizeConfig(raw) {
   }
   const minutes = Number(source.quotaCooldownMinutes)
   const contextWindowK = Number(source.contextWindowK)
+  const maxConcurrentRaw = Number(source.maxConcurrent)
+  const minIntervalRaw = Number(source.minIntervalMs)
   const models = (Array.isArray(source.models) ? source.models : [])
     .map((m) => {
       const entry = { id: typeof m?.id === 'string' ? m.id.trim() : '', name: clampText(typeof m?.name === 'string' ? m.name.trim() : '', 120) }
@@ -310,16 +334,23 @@ function normalizeConfig(raw) {
     .filter((m) => m.id !== '')
   return {
     accounts,
-    strategy: source.strategy === 'round-robin' || source.strategy === 'least-used' ? source.strategy : 'fill-first',
+    strategy: source.strategy === 'round-robin' || source.strategy === 'least-used' ? 'round-robin' : 'fill-first',
     defaultEffort: source.defaultEffort !== 'auto' && EFFORT_SET.has(source.defaultEffort) ? source.defaultEffort : 'auto',
     quotaCooldownMinutes: Number.isFinite(minutes) && minutes > 0 ? Math.min(minutes, 1440) : 30,
     contextWindowK: Number.isFinite(contextWindowK) && contextWindowK > 0 ? Math.min(contextWindowK, MAX_CONTEXT_WINDOW_K) : DEFAULT_CONTEXT_WINDOW_K,
     models,
+    proxyEnabled: source.proxyEnabled === true,
+    proxySubscriptionUrl: typeof source.proxySubscriptionUrl === 'string' ? source.proxySubscriptionUrl.trim() : '',
+    proxyCheckMinutes: Number.isFinite(Number(source.proxyCheckMinutes)) && Number(source.proxyCheckMinutes) > 0 ? Math.min(Number(source.proxyCheckMinutes), 1440) : 10,
+    proxyCorePath: typeof source.proxyCorePath === 'string' ? source.proxyCorePath.trim() : '',
+    smoothRequests: source.smoothRequests === true,
+    maxConcurrent: Number.isFinite(maxConcurrentRaw) && maxConcurrentRaw >= 1 ? Math.min(8, Math.floor(maxConcurrentRaw)) : 2,
+    minIntervalMs: Number.isFinite(minIntervalRaw) && minIntervalRaw >= 0 ? Math.min(5000, Math.floor(minIntervalRaw)) : 300,
   }
 }
 
 function freshRuntime() {
-  return { version: STATE_VERSION, usage: {}, health: {}, cursor: 0, rotateCursor: 0, sessionAffinity: {}, lastRefreshAt: 0, lastRefreshError: '' }
+  return { version: STATE_VERSION, usage: {}, health: {}, cursor: 0, sessionAffinity: {}, lastRefreshAt: 0, lastRefreshError: '' }
 }
 
 function loadRuntimeFile(file) {
@@ -507,9 +538,14 @@ class AdaptionPool {
     this.saveChain = Promise.resolve()
     this.writeChain = Promise.resolve()
     this.onCatalogChanged = undefined
+    this.proxy = null
     this.getSessions = typeof options.getSessions === 'function' ? options.getSessions : null
-    this.recentEvents = []
     this.probeRun = null
+    this.rateEvents = []
+    this.sharedLimitUntil = 0
+    this.sharedLimitSince = 0
+    this.inflightRequests = 0
+    this.lastSlotStartAt = 0
 
     const raw = loadRuntimeFile(this.file) ?? (options.file ? null : loadRuntimeFile(legacyStateFile()))
     const migratedState = raw !== null && !existsSync(this.file)
@@ -533,7 +569,6 @@ class AdaptionPool {
       runtime.lastRefreshAt = num(raw.lastRefreshAt)
       runtime.lastRefreshError = clampText(typeof raw.lastRefreshError === 'string' ? raw.lastRefreshError : '', 400)
     }
-    runtime.rotateCursor = Number.isFinite(raw.rotateCursor) ? Math.trunc(raw.rotateCursor) : 0
     for (const [key, entry] of Object.entries(raw.sessionAffinity && typeof raw.sessionAffinity === 'object' ? raw.sessionAffinity : {})) {
       if (!entry || typeof entry !== 'object' || typeof entry.accountId !== 'string' || entry.accountId === '') continue
       runtime.sessionAffinity[clampText(String(key), 200)] = { accountId: entry.accountId, updatedAt: num(entry.updatedAt) }
@@ -549,6 +584,9 @@ class AdaptionPool {
       }
     }
     this.config = config
+    // The old standalone "least-used" mode is now built in as LRU placement;
+    // rewrite a stored value so DSH settings reflect the migrated mode.
+    if (unwrapValue(options.initialConfig)?.strategy === 'least-used') this.pendingConfigWrite = true
     // Runtime state carried over from the pre-rename folder: write it once under the new path.
     if (migratedState) this.persist()
   }
@@ -595,7 +633,36 @@ class AdaptionPool {
       try { this.config = normalizeConfig(JSON.parse(before)) } catch { /* keep mutated config */ }
       throw error
     }
+    try { this.proxy?.accountsChanged?.() } catch { /* proxy bookkeeping must never break settings */ }
     return this.config
+  }
+
+  /** Base URL of the local relay for an account when proxy mode is active for it, else null. */
+  proxyBaseFor(account) {
+    try { return account && this.proxy ? this.proxy.relayBaseFor(account.id) : null } catch { return null }
+  }
+
+  async updateProxySettings(patch = {}) {
+    const next = { ...this.config }
+    if (patch.subscriptionUrl !== undefined) {
+      const url = String(patch.subscriptionUrl ?? '').trim()
+      if (url !== '' && !/^https?:\/\//i.test(url)) throw new Error('订阅链接需以 http:// 或 https:// 开头')
+      next.proxySubscriptionUrl = url
+    }
+    if (patch.enabled !== undefined) next.proxyEnabled = patch.enabled === true
+    if (patch.checkMinutes !== undefined) {
+      const minutes = Number(patch.checkMinutes)
+      if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('检测间隔必须是正数（分钟）')
+      next.proxyCheckMinutes = Math.min(minutes, 1440)
+    }
+    if (patch.corePath !== undefined) next.proxyCorePath = String(patch.corePath ?? '').trim()
+    await this.applyConfigChange((config) => {
+      config.proxySubscriptionUrl = next.proxySubscriptionUrl
+      config.proxyEnabled = next.proxyEnabled
+      config.proxyCheckMinutes = next.proxyCheckMinutes
+      config.proxyCorePath = next.proxyCorePath
+    })
+    return { enabled: this.config.proxyEnabled, checkMinutes: this.config.proxyCheckMinutes, corePathSet: this.config.proxyCorePath !== '' }
   }
 
   /* ------------------------------------------------------------- runtime */
@@ -644,12 +711,7 @@ class AdaptionPool {
     const ready = usable.filter((a) => !(this.healthOf(a.id).cooldownUntil > now))
     if (ready.length === 0) return []
     let ordered
-    if (this.config.strategy === 'least-used') {
-      ordered = [...ready].sort((a, b) =>
-        this.recentRequests(a.id, now) - this.recentRequests(b.id, now)
-        || this.usageOf(a.id).estimatedCredits - this.usageOf(b.id).estimatedCredits
-        || accounts.indexOf(a) - accounts.indexOf(b))
-    } else if (this.config.strategy === 'fill-first') {
+    if (this.config.strategy === 'fill-first') {
       ordered = ready
     } else {
       const count = accounts.length
@@ -677,12 +739,102 @@ class AdaptionPool {
     return earliest
   }
 
+  /* --------------------------------------------------- shared limit guard */
+
+  /** Pool-level view of the shared rate-limit breaker (may be inactive). */
+  sharedLimitState(now = Date.now()) {
+    const until = this.sharedLimitUntil
+    const active = until > now
+    if (!active && until !== 0) this.sharedLimitUntil = 0
+    const cutoff = now - SHARED_LIMIT_WINDOW_MS
+    const recent = new Set()
+    for (const event of this.rateEvents) if (event && event.ts >= cutoff) recent.add(event.accountId)
+    return {
+      active,
+      until: active ? until : 0,
+      remainingMs: active ? until - now : 0,
+      since: active ? this.sharedLimitSince : 0,
+      recentRateLimited: recent.size,
+      threshold: this.sharedLimitThreshold(),
+    }
+  }
+
+  sharedLimitThreshold() {
+    const enabled = this.config.accounts.filter((a) => a.enabled && typeof a.apiKey === 'string' && a.apiKey !== '').length
+    // One key cannot prove a shared limit; two keys need both; larger pools need 3.
+    return enabled >= 2 ? Math.min(3, enabled) : 0
+  }
+
+  /**
+   * Record one account's 429 and trip the shared breaker when enough distinct
+   * keys are rate limited inside the window. Returns the updated state.
+   */
+  noteRateLimited(accountId, retryAfterMs, now = Date.now()) {
+    const cutoff = now - SHARED_LIMIT_WINDOW_MS
+    this.rateEvents = this.rateEvents.filter((event) => event && event.ts >= cutoff)
+    if (!this.rateEvents.some((event) => event.accountId === accountId)) {
+      this.rateEvents.push({ ts: now, accountId, retryAfterMs: num(retryAfterMs) })
+    }
+    const threshold = this.sharedLimitThreshold()
+    const distinct = new Set(this.rateEvents.map((event) => event.accountId))
+    if (threshold > 0 && distinct.size >= threshold && this.sharedLimitUntil <= now) {
+      const hints = this.rateEvents.map((event) => num(event.retryAfterMs)).filter((v) => v > 0)
+      const hint = hints.length > 0 ? Math.max(...hints) : 0
+      const base = hint > 0 ? Math.max(SHARED_LIMIT_MIN_MS, hint) : SHARED_LIMIT_BASE_MS
+      const cooldown = Math.min(SHARED_LIMIT_MAX_MS, base) + Math.floor(Math.random() * 3000)
+      this.sharedLimitSince = now
+      this.sharedLimitUntil = now + cooldown
+      this.rateEvents = []
+      this.warn(`dsh-adaption-connect: ${distinct.size} keys hit 429 within ${Math.round(SHARED_LIMIT_WINDOW_MS / 1000)}s — pausing the pool for ${Math.round(cooldown / 1000)}s (shared/IP rate limit)`)
+    }
+    return this.sharedLimitState(now)
+  }
+
+  clearSharedLimit() {
+    this.sharedLimitUntil = 0
+    this.sharedLimitSince = 0
+    this.rateEvents = []
+  }
+
+  /**
+   * Optional request smoothing (off by default). Acquires one of
+   * maxConcurrent streaming slots and spaces request starts by
+   * minIntervalMs. Resolves to a release callback, or null when aborted.
+   */
+  async acquireSlot(signal) {
+    if (this.config.smoothRequests !== true) return () => {}
+    const max = Math.min(8, Math.max(1, Math.floor(Number(this.config.maxConcurrent) || 2)))
+    const gapMs = Math.min(5000, Math.max(0, Math.floor(Number(this.config.minIntervalMs) || 0)))
+    while (true) {
+      if (signal?.aborted) return null
+      if (this.inflightRequests < max) {
+        const wait = gapMs - (Date.now() - this.lastSlotStartAt)
+        if (wait <= 0) {
+          this.inflightRequests += 1
+          this.lastSlotStartAt = Date.now()
+          let released = false
+          return () => {
+            if (released) return
+            released = true
+            this.inflightRequests = Math.max(0, this.inflightRequests - 1)
+          }
+        }
+        const ok = await sleepAbortable(Math.min(wait, 1000), signal)
+        if (!ok) return null
+        continue
+      }
+      const ok = await sleepAbortable(100, signal)
+      if (!ok) return null
+    }
+  }
+
   /* ------------------------------------------------------ session affinity */
 
   /**
-   * Conversation key for affinity: a subagent (or rewind child) follows its
-   * parent lineage to the root session, so a whole conversation tree shares
-   * one preferred account. Falls back to the raw session id when the sessions
+   * Affinity key for one request. Each conversation and each subagent keeps
+   * its own binding, so a subagent can be placed on a different, least-used
+   * account; only rewind children follow their parent branch back to the
+   * original conversation. Falls back to the raw session id when the sessions
    * service is unavailable.
    */
   async resolveSessionKey(sessionId) {
@@ -695,9 +847,9 @@ class AdaptionPool {
       let guard = 0
       while (session && guard < 16) {
         const header = session.header
-        const origin = header?.origin
-        const isChild = origin === 'subagent' || origin === 'rewind' || (origin === undefined && num(header?.delegationDepth) > 0)
-        if (!isChild || !header.parentSession) break
+        // Subagents get their own binding and their own LRU placement; only a
+        // rewind child continues the original conversation's affinity.
+        if (header?.origin !== 'rewind' || !header.parentSession) break
         const parent = await get(header.parentSession)
         if (!parent) break
         session = parent
@@ -724,28 +876,25 @@ class AdaptionPool {
   }
 
   /**
-   * Bind a conversation to the next account in the rotation (a new
-   * conversation moves to the following account). Returns the account, or
-   * null when nothing is ready right now.
+   * Bind a new conversation or subagent to the least-recently-used ready
+   * account: never-used keys first, then the key whose last activity (claim,
+   * success or failure) is oldest. Claiming stamps lastAssignedAt so a burst
+   * of new sessions and subagents lands on different keys.
    */
   assignAffinity(sessionKey, now = Date.now()) {
     if (!sessionKey) return null
-    const usable = this.config.accounts.filter((a) => this.accountUsable(a, now))
-    const ready = usable.filter((a) => !(this.healthOf(a.id).cooldownUntil > now))
+    const order = new Map(this.config.accounts.map((a, index) => [a.id, index]))
+    const ready = this.config.accounts.filter((a) => this.accountUsable(a, now) && !(this.healthOf(a.id).cooldownUntil > now))
     if (ready.length === 0) return null
-    const count = this.config.accounts.length
-    const start = count > 0 ? ((this.runtime.rotateCursor % count) + count) % count : 0
-    for (let i = 0; i < count; i += 1) {
-      const account = this.config.accounts[(start + i) % count]
-      if (!ready.includes(account)) continue
-      this.runtime.sessionAffinity[sessionKey] = { accountId: account.id, updatedAt: now }
-      const index = this.config.accounts.findIndex((a) => a.id === account.id)
-      this.runtime.rotateCursor = count > 0 ? (index + 1) % count : 0
-      this.pruneAffinity(now)
-      this.persist()
-      return account
-    }
-    return null
+    const account = [...ready].sort((a, b) =>
+      lruTimestampOf(this.healthOf(a.id)) - lruTimestampOf(this.healthOf(b.id))
+      || (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))[0]
+    if (!account) return null
+    this.runtime.sessionAffinity[sessionKey] = { accountId: account.id, updatedAt: now }
+    this.healthOf(account.id).lastAssignedAt = now
+    this.pruneAffinity(now)
+    this.persist()
+    return account
   }
 
   pruneAffinity(now = Date.now()) {
@@ -756,17 +905,7 @@ class AdaptionPool {
     }
   }
 
-  /** Requests recorded for one account inside the least-used rolling window. */
-  recentRequests(accountId, now = Date.now()) {
-    const cutoff = now - RECENT_WINDOW_MS
-    if (this.recentEvents.length > 0) this.recentEvents = this.recentEvents.filter((event) => event && event.ts >= cutoff)
-    let count = 0
-    for (const event of this.recentEvents) if (event.id === accountId) count += 1
-    return count
-  }
-
   addUsage(accountId, usage, modelId) {
-    this.recentEvents.push({ ts: Date.now(), id: accountId })
     const account = this.usageOf(accountId)
     const input = num(usage?.inputTokens)
     const output = num(usage?.outputTokens)
@@ -788,10 +927,13 @@ class AdaptionPool {
     health.lastError = ''
     health.lastSuccessAt = now
     health.lastUsedAt = now
+    // A successful call is proof that at least one channel works: clear any
+    // shared-limit breaker and its evidence window.
+    this.clearSharedLimit()
     if (sessionKey) this.runtime.sessionAffinity[sessionKey] = { accountId, updatedAt: now }
     this.usageOf(accountId).requests += 1
     this.addUsage(accountId, usage, modelId)
-    if (this.config.strategy !== 'fill-first') {
+    if (this.config.strategy === 'round-robin') {
       const index = this.config.accounts.findIndex((a) => a.id === accountId)
       if (index >= 0) this.runtime.cursor = (index + 1) % Math.max(1, this.config.accounts.length)
     }
@@ -816,6 +958,7 @@ class AdaptionPool {
       health.state = 'rate'
       const rateWait = verdict.retryAfterMs && verdict.retryAfterMs > 0 ? Math.max(verdict.retryAfterMs, 5000) : 60000
       health.cooldownUntil = now + rateWait
+      this.noteRateLimited(accountId, verdict.retryAfterMs, now)
     } else if (verdict.kind === 'transient') {
       health.state = 'transient'
       health.cooldownUntil = now + Math.max(verdict.retryAfterMs ?? 0, 15000)
@@ -871,7 +1014,12 @@ class AdaptionPool {
 
   /** Bulk import: parsed client-side from one-key-per-line text; duplicates and blanks are skipped. */
   async addAccountsBulk(payload = {}) {
-    const items = Array.isArray(payload.items) ? payload.items : []
+    const raw = payload.items
+    const items = typeof raw === 'string'
+      ? raw.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line !== '').map((apiKey) => ({ apiKey }))
+      : Array.isArray(raw)
+        ? raw.map((item) => (typeof item === 'string' ? { apiKey: item } : item)).filter((item) => item && typeof item === 'object')
+        : []
     if (items.length === 0) throw new Error('没有可导入的 API key')
     if (items.length > 100) throw new Error('单次最多导入 100 个 key')
     const added = []
@@ -882,7 +1030,7 @@ class AdaptionPool {
         skipped.push(`第 ${index + 1} 项：key 为空或含空白字符`)
         continue
       }
-      if (this.config.accounts.some((a) => a.apiKey === apiKey)) {
+      if (this.config.accounts.some((a) => a.apiKey === apiKey) || added.some((a) => a.apiKey === apiKey)) {
         skipped.push(`…${apiKey.slice(-4)}：已在池中`)
         continue
       }
@@ -990,8 +1138,9 @@ class AdaptionPool {
   async updateSettings(patch) {
     const next = { ...this.config }
     if (patch.strategy !== undefined) {
-      if (patch.strategy !== 'round-robin' && patch.strategy !== 'fill-first' && patch.strategy !== 'least-used') throw new Error('未知的选号策略')
-      next.strategy = patch.strategy
+      const wanted = patch.strategy === 'least-used' ? 'round-robin' : patch.strategy
+      if (wanted !== 'round-robin' && wanted !== 'fill-first') throw new Error('未知的选号策略')
+      next.strategy = wanted
     }
     if (patch.defaultEffort !== undefined) {
       if (patch.defaultEffort !== 'auto' && !EFFORT_SET.has(patch.defaultEffort)) throw new Error('未知的思考深度')
@@ -1007,14 +1156,38 @@ class AdaptionPool {
       if (!Number.isFinite(sizeK) || sizeK <= 0) throw new Error('上下文大小必须是正数（K tokens）')
       next.contextWindowK = Math.min(sizeK, MAX_CONTEXT_WINDOW_K)
     }
+    if (patch.smoothRequests !== undefined) {
+      next.smoothRequests = patch.smoothRequests === true
+    }
+    if (patch.maxConcurrent !== undefined) {
+      const value = Number(patch.maxConcurrent)
+      if (!Number.isFinite(value) || value < 1) throw new Error('最大并发数必须是不小于 1 的整数')
+      next.maxConcurrent = Math.min(8, Math.floor(value))
+    }
+    if (patch.minIntervalMs !== undefined) {
+      const value = Number(patch.minIntervalMs)
+      if (!Number.isFinite(value) || value < 0) throw new Error('请求间隔必须是不小于 0 的数字（毫秒）')
+      next.minIntervalMs = Math.min(5000, Math.floor(value))
+    }
     await this.applyConfigChange((config) => {
       config.strategy = next.strategy
       config.defaultEffort = next.defaultEffort
       config.quotaCooldownMinutes = next.quotaCooldownMinutes
       config.contextWindowK = next.contextWindowK
+      config.smoothRequests = next.smoothRequests
+      config.maxConcurrent = next.maxConcurrent
+      config.minIntervalMs = next.minIntervalMs
     })
     try { this.onCatalogChanged?.() } catch (error) { this.warn(`dsh-adaption-connect: catalog refresh failed: ${error?.message ?? error}`) }
-    return { strategy: this.config.strategy, defaultEffort: this.config.defaultEffort, quotaCooldownMinutes: this.config.quotaCooldownMinutes, contextWindowK: this.config.contextWindowK }
+    return {
+      strategy: this.config.strategy,
+      defaultEffort: this.config.defaultEffort,
+      quotaCooldownMinutes: this.config.quotaCooldownMinutes,
+      contextWindowK: this.config.contextWindowK,
+      smoothRequests: this.config.smoothRequests,
+      maxConcurrent: this.config.maxConcurrent,
+      minIntervalMs: this.config.minIntervalMs,
+    }
   }
 
   /* --------------------------------------------------------------- status */
@@ -1034,7 +1207,12 @@ class AdaptionPool {
         defaultEffort: this.config.defaultEffort,
         quotaCooldownMinutes: this.config.quotaCooldownMinutes,
         contextWindowK: this.config.contextWindowK,
+        smoothRequests: this.config.smoothRequests,
+        maxConcurrent: this.config.maxConcurrent,
+        minIntervalMs: this.config.minIntervalMs,
       },
+      sharedLimit: this.sharedLimitState(now),
+      smooth: { inflight: this.inflightRequests },
       efforts: EFFORTS.map((id) => ({ id, name: EFFORT_LABELS[id] })),
       accounts: this.config.accounts.map((a) => {
         const health = this.healthOf(a.id)
@@ -1049,7 +1227,6 @@ class AdaptionPool {
           enabled: a.enabled,
           creditTopUp,
           usage: { ...usage, estimatedCredits: round6(usage.estimatedCredits) },
-          recent: this.recentRequests(a.id, now),
           remainingCredits: remaining,
           health: {
             ...health,
@@ -1077,6 +1254,7 @@ class AdaptionPool {
       lastRefreshAt: this.runtime.lastRefreshAt,
       lastRefreshError: this.runtime.lastRefreshError,
       probe: this.probeProgress(),
+      proxy: this.proxy ? this.proxy.status() : null,
       time: now,
     }
   }
@@ -1170,7 +1348,7 @@ class AdaptionPool {
     const started = Date.now()
     let response
     try {
-      response = await fetch(`${BASE_URL}/models?type=hosted`, {
+      response = await fetch(`${this.proxyBaseFor(account) ?? BASE_URL}/models?type=hosted`, {
         method: 'GET',
         headers: { Authorization: `Bearer ${account.apiKey}`, Accept: 'application/json' },
         signal,
@@ -1233,7 +1411,7 @@ class AdaptionPool {
     let response
     let text = ''
     try {
-      response = await fetch(`${BASE_URL}/chat/completions`, {
+      response = await fetch(`${this.proxyBaseFor(account) ?? BASE_URL}/chat/completions`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${account.apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ model: modelId, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, stream: false }),
@@ -1387,7 +1565,7 @@ class AdaptionPool {
   }
 
   /** pi-ai model descriptors for the current model catalog. */
-  piModels() {
+  piModels(baseUrlOverride) {
     const list = this.effectiveModels()
     return list.map((entry) => {
       const meta = BUILTIN_BY_ID.get(entry.id)
@@ -1403,7 +1581,7 @@ class AdaptionPool {
         name: modelDisplayName(entry.name || meta?.name || entry.id, contextWindow, meta),
         api: 'openai-responses',
         provider: PROVIDER_ID,
-        baseUrl: BASE_URL,
+        baseUrl: baseUrlOverride ?? BASE_URL,
         input: [...input],
         cost: {
           input: meta?.price.input ?? 0,
@@ -1423,7 +1601,7 @@ class AdaptionPool {
 
 /* -------------------------------------------------------- pi-ai adapter glue */
 
-function makePiProvider(pool) {
+function makePiProvider(pool, baseUrl = BASE_URL) {
   const auth = {
     apiKey: {
       name: 'Adaption API key',
@@ -1438,14 +1616,15 @@ function makePiProvider(pool) {
     name: PROVIDER_NAME,
     baseUrl: BASE_URL,
     auth,
-    models: pool.piModels(),
+    models: pool.piModels(baseUrl),
     api: openAIResponsesApi(),
   })
-  return { ...base, getModels: () => pool.piModels() }
+  return { ...base, getModels: () => pool.piModels(baseUrl) }
 }
 
 function makeAttemptAdapter(pool, account) {
-  const piProvider = makePiProvider(pool)
+  // With proxy mode on, this attempt's requests go to the local relay for the account's node.
+  const piProvider = makePiProvider(pool, pool.proxyBaseFor(account) ?? BASE_URL)
   const profile = {
     provider: PROVIDER_ID,
     displayName: PROVIDER_NAME,
@@ -1520,14 +1699,29 @@ class AdaptionAdapter extends LlmAdapter {
 
     const MAX_WAIT_MS = 90000
     const signal = options.signal
-    // Session affinity: one conversation (subagents follow their parent) keeps
-    // the account it was assigned to; new conversations advance the rotation.
+    // Affinity is per conversation + model: new sessions and subagents are
+    // placed on the least-recently-used ready account, and switching the model
+    // inside one conversation picks that model's own LRU-assigned account.
     const sessionKey = await this.pool.resolveSessionKey(options.sessionId)
-    const preferredId = this.pool.affinityAccountId(sessionKey) ?? this.pool.assignAffinity(sessionKey)?.id ?? null
+    const affinityKey = sessionKey ? `${sessionKey}::${model}` : null
+    const boundId = this.pool.affinityAccountId(affinityKey)
+    // fill-first keeps the bound account. round-robin uses the LRU placement
+    // for the first request of a new binding, then advances after each success.
+    const preferredId = boundId
+      ? (this.pool.config.strategy === 'round-robin' ? null : boundId)
+      : (this.pool.assignAffinity(affinityKey)?.id ?? null)
     let waitedMs = 0
     let lastFailure
 
     while (true) {
+      const shared = this.pool.sharedLimitState()
+      if (shared.active) {
+        yield finishError(surfaceWaitFailure({
+          code: 'RATE_LIMIT',
+          message: `Adaption：多个账号在短时间内同时被限流，疑似共享/IP 限流，已暂停轮换，约 ${Math.max(1, Math.ceil(shared.remainingMs / 1000))} 秒后自动恢复。`,
+        }, shared.remainingMs))
+        return
+      }
       const candidates = this.pool.orderedCandidates(undefined, preferredId)
       if (candidates.length === 0) {
         const anyUsable = this.pool.config.accounts.some((a) => this.pool.accountUsable(a, Date.now()))
@@ -1556,74 +1750,88 @@ class AdaptionAdapter extends LlmAdapter {
       }
 
       for (const account of candidates) {
-        const attempt = makeAttemptAdapter(this.pool, account)
-        const attemptUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
-        let emitted = false
-        let failed = false
-        let failure
-        let aborted = false
+        if (this.pool.sharedLimitState().active) break
+        const releaseSlot = await this.pool.acquireSlot(signal)
+        if (!releaseSlot) { yield finishAborted(); return }
         try {
-          const iterator = attempt.stream(options)[Symbol.asyncIterator]()
-          while (true) {
-            const step = await iterator.next()
-            if (step.done) break
-            const chunk = step.value
-            if (!chunk) continue
-            if (chunk.type === 'usage') {
-              const usage = chunk.usage
-              attemptUsage.inputTokens += num(usage?.inputTokens)
-              attemptUsage.outputTokens += num(usage?.outputTokens)
-              attemptUsage.cacheReadTokens += num(usage?.cacheReadTokens)
-              attemptUsage.cacheWriteTokens += num(usage?.cacheWriteTokens)
-              continue
-            }
-            if (chunk.type === 'finish') {
-              const kind = chunk.reason?.kind
-              if (kind === 'error') {
-                failed = true
-                failure = chunk.reason.failure ?? { code: 'SERVER', message: 'Adaption request failed' }
-                break
+          const attempt = makeAttemptAdapter(this.pool, account)
+          const attemptUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+          let emitted = false
+          let failed = false
+          let failure
+          let aborted = false
+          try {
+            const iterator = attempt.stream(options)[Symbol.asyncIterator]()
+            while (true) {
+              const step = await iterator.next()
+              if (step.done) break
+              const chunk = step.value
+              if (!chunk) continue
+              if (chunk.type === 'usage') {
+                const usage = chunk.usage
+                attemptUsage.inputTokens += num(usage?.inputTokens)
+                attemptUsage.outputTokens += num(usage?.outputTokens)
+                attemptUsage.cacheReadTokens += num(usage?.cacheReadTokens)
+                attemptUsage.cacheWriteTokens += num(usage?.cacheWriteTokens)
+                continue
               }
-              if (kind === 'aborted') {
-                aborted = true
+              if (chunk.type === 'finish') {
+                const kind = chunk.reason?.kind
+                if (kind === 'error') {
+                  failed = true
+                  failure = chunk.reason.failure ?? { code: 'SERVER', message: 'Adaption request failed' }
+                  break
+                }
+                if (kind === 'aborted') {
+                  aborted = true
+                  yield chunk
+                  return
+                }
+                // Success.
+                this.pool.noteSuccess(account.id, attemptUsage, model, affinityKey)
+                if (attemptUsage.inputTokens > 0 || attemptUsage.outputTokens > 0 || attemptUsage.cacheReadTokens > 0 || attemptUsage.cacheWriteTokens > 0) {
+                  yield { type: 'usage', usage: attemptUsage }
+                }
                 yield chunk
                 return
               }
-              // Success.
-              this.pool.noteSuccess(account.id, attemptUsage, model, sessionKey)
-              if (attemptUsage.inputTokens > 0 || attemptUsage.outputTokens > 0 || attemptUsage.cacheReadTokens > 0 || attemptUsage.cacheWriteTokens > 0) {
-                yield { type: 'usage', usage: attemptUsage }
-              }
+              emitted = true
               yield chunk
+            }
+          } catch (error) {
+            failed = true
+            failure = failureFromError(error)
+          }
+
+          if (!failed) {
+            if (!aborted) {
+              // The attempt ended without a finish chunk: treat as a broken stream.
+              failure = { code: 'STREAM_CLOSED', message: 'Adaption stream ended without a finish event' }
+            } else {
               return
             }
-            emitted = true
-            yield chunk
           }
-        } catch (error) {
-          failed = true
-          failure = failureFromError(error)
-        }
 
-        if (!failed) {
-          if (!aborted) {
-            // The attempt ended without a finish chunk: treat as a broken stream.
-            failure = { code: 'STREAM_CLOSED', message: 'Adaption stream ended without a finish event' }
-          } else {
+          this.pool.addUsage(account.id, attemptUsage, model)
+          const verdict = this.pool.noteFailure(account.id, failure)
+          lastFailure = failure
+          if (emitted || !verdict.retryable) {
+            yield { type: 'usage', usage: attemptUsage }
+            yield finishError(surfaceFailure(localizeFailure(failure)))
             return
           }
+          // A 429 burst across keys trips the shared breaker: stop walking
+          // accounts and let the outer loop surface the shared-limit error.
+          if (this.pool.sharedLimitState().active) break
+          // Retryable failure before any content was streamed: try the next account.
+        } finally {
+          releaseSlot()
         }
-
-        this.pool.addUsage(account.id, attemptUsage, model)
-        const verdict = this.pool.noteFailure(account.id, failure)
-        lastFailure = failure
-        if (emitted || !verdict.retryable) {
-          yield { type: 'usage', usage: attemptUsage }
-          yield finishError(surfaceFailure(localizeFailure(failure)))
-          return
-        }
-        // Retryable failure before any content was streamed: try the next account.
       }
+
+      // Breaker tripped during the account walk: surface the shared-limit
+      // message right away instead of waiting for a single key to thaw.
+      if (this.pool.sharedLimitState().active) continue
 
       // Every candidate failed retryably. If the failure looks short-lived and
       // the earliest account is back soon, wait (bounded) and retry once.
@@ -1716,6 +1924,7 @@ function makeActionHandler(pool, importFromDshCredential) {
     const action = typeof payload?.action === 'string' ? payload.action : ''
     try {
       let result
+      if (action.startsWith('proxy.') && !pool.proxy) throw new Error('代理模块不可用')
       switch (action) {
         case 'add':
           result = await pool.addAndProbe(payload)
@@ -1758,6 +1967,40 @@ function makeActionHandler(pool, importFromDshCredential) {
           break
         case 'importCredential':
           result = await importFromDshCredential()
+          break
+        case 'proxy.save':
+          result = await pool.updateProxySettings(payload)
+          await pool.proxy.reconfigure()
+          break
+        case 'proxy.refresh':
+          result = await pool.proxy.refreshSubscription()
+          break
+        case 'proxy.test':
+          result = pool.proxy.startTest()
+          break
+        case 'proxy.toggleNode':
+          result = await pool.proxy.setNodeEnabled(String(payload.nodeId ?? ''), payload.enabled === true)
+          break
+        case 'proxy.setNodes':
+          result = await pool.proxy.setNodesEnabled(Array.isArray(payload.nodeIds) ? payload.nodeIds : [], payload.enabled === true)
+          break
+        case 'proxy.enableAll':
+          result = await pool.proxy.setAllEnabled(true)
+          break
+        case 'proxy.disableAll':
+          result = await pool.proxy.setAllEnabled(false)
+          break
+        case 'proxy.installCore':
+          result = await pool.proxy.installCore()
+          break
+        case 'proxy.start':
+        case 'proxy.restart':
+          await pool.proxy.applyCoreConfig()
+          result = { started: pool.proxy.core.status === 'running' }
+          break
+        case 'proxy.stop':
+          await pool.proxy.stopCore()
+          result = { stopped: true }
           break
         default:
           sendJson(res, 400, { ok: false, error: `未知操作："${action}"` })
@@ -1807,6 +2050,13 @@ export function apply(ctx, config) {
       { op: 'set', path: ['quotaCooldownMinutes'], value: next.quotaCooldownMinutes },
       { op: 'set', path: ['contextWindowK'], value: next.contextWindowK },
       { op: 'set', path: ['models'], value: next.models },
+      { op: 'set', path: ['smoothRequests'], value: next.smoothRequests === true },
+      { op: 'set', path: ['maxConcurrent'], value: next.maxConcurrent },
+      { op: 'set', path: ['minIntervalMs'], value: next.minIntervalMs },
+      { op: 'set', path: ['proxyEnabled'], value: next.proxyEnabled },
+      { op: 'set', path: ['proxySubscriptionUrl'], value: next.proxySubscriptionUrl },
+      { op: 'set', path: ['proxyCheckMinutes'], value: next.proxyCheckMinutes },
+      { op: 'set', path: ['proxyCorePath'], value: next.proxyCorePath },
     ]
     await service.mutate(settingsNs, ops, undefined)
   }
@@ -1824,6 +2074,17 @@ export function apply(ctx, config) {
     getSessions: () => {
       try { return ctx.get?.('sessions') } catch { return undefined }
     },
+  })
+  const proxy = new ProxyPool({
+    dir: stateDir(),
+    getConfig: () => pool.config,
+    getAccounts: () => pool.config.accounts,
+    logger: ctx.logger,
+  })
+  pool.proxy = proxy
+  ctx.effect(() => {
+    proxy.start().catch((error) => pool.warn(`dsh-adaption-connect: proxy pool failed to start: ${error?.message ?? error}`))
+    return () => { proxy.dispose().catch(() => {}) }
   })
   // Configuration read from the pre-rename namespace: re-commit it under the new namespace.
   if (settingsRow?.legacy && pool.config.accounts.length > 0) pool.pendingConfigWrite = true
