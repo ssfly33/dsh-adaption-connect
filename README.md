@@ -173,42 +173,64 @@ Optional per-account egress through proxy nodes, managed in **Settings → Adapt
 
 - **Subscription** — fetched with user agent `sing-box 1.14.13` (native sing-box JSON). Only node outbounds are kept
   (`vless` / `vmess` / `hysteria2` / `tuic` / `trojan` / `anytls` / `shadowsocks` …); groups, rules, DNS and inbounds
-  are dropped. A node keeps its display name and gets an internal id `n0…nN`. The subscription URL is saved with the
-  `secret` role; the status API only reports its host.
+  are dropped. A node keeps its display name and gets an internal id `n0…nN` that may change between refreshes. Nodes
+  are matched across refreshes by a stable fingerprint (name + type + connection fields), so re-ordered or re-numbered
+  nodes keep their enabled / test state, duplicate entries are dropped, and nodes you deleted are skipped even when the
+  subscription lists them again. The subscription URL is saved with the `secret` role; the status API only reports its
+  host.
   **vmess TLS auto-fix**: sing-box supports vmess, but some subscriptions ship vmess nodes with `tls.enabled: true`
   while the server only speaks plaintext ws. On every fetch such vmess nodes are probed with a TLS handshake; when the
   server clearly answers in plaintext the TLS flag is dropped (and the node's old test result is cleared so it is
   re-tested). Timeouts and real TLS servers are left untouched. The count is shown after a fetch.
-- **Core** — sing-box `v1.14.13` is pinned. On first use the platform archive is downloaded, its SHA-256 checked (see
-  `CORE_ASSETS` in `proxy.js`) and unpacked to `~/.dsh/adaption-connect/bin/sing-box(.exe)`; `proxyCorePath` can point
-  at an existing binary instead. The generated config has one `mixed` inbound per enabled node on `127.0.0.1` with a
+- **Core** — sing-box `v1.14.13` is pinned. On first use the platform archive is downloaded from GitHub or — when
+  GitHub itself is unreachable — from a built-in mirror list (`gh-proxy.com`, `ghproxy.net`, `ghfast.top`, `gh.llkk.cc`)
+  ranked by a 64 KB range-probe speed test; the fastest reachable source wins, each candidate is SHA-256 checked (see
+  `CORE_ASSETS` in `proxy.js`), and the winner is unpacked to `~/.dsh/adaption-connect/bin/sing-box(.exe)`;
+  `proxyCorePath` can point at an existing binary instead. The generated config has one `mixed` inbound per enabled node on `127.0.0.1` with a
   random port, one route rule per inbound to that node, `direct` as the final outbound, and local DNS. `sing-box check`
   runs before start; the core log is `~/.dsh/adaption-connect/sing-box/sing-box.log`.
 - **Binding** — every active API key (enabled account with a non-empty key) gets one node. Bindings are sticky: an
   account keeps its node while it is still enabled and healthy. A new or lost binding takes the fastest free usable
   node by `latencyMs` (ties follow subscription order). Accounts left without a node go direct to Adaption. When the
   number of usable nodes is below the number of active APIs the Proxy tab shows a "节点不足" banner with usable /
-  active / missing counts; the banner clears once enough nodes are usable again.
+  active / missing counts; the banner clears once enough nodes are usable again. **Precheck** — when a previously
+  disabled account is re-enabled (or a new account is added while the proxy is on), the plugin first probes its bound
+  node and, on failure, tries the other enabled nodes (usable first, then by latency) and rebinds the account; when no
+  enabled node passes, the account goes direct (native IP) and the Proxy tab shows a dismissible warning banner.
 - **Requests** — with proxy mode on and a usable node for the account, `model.baseUrl` points at the plugin's local
   relay `http://127.0.0.1:<relayPort>/p/<token>/<accountId>/v1`. The relay opens a CONNECT tunnel through that node's
   sing-box inbound and streams (SSE) to `https://api.prod.adaptionlabs.ai/api/v1`. Without a usable node the request
   falls back to the direct endpoint. The relay token is random per process and the relay only listens on 127.0.0.1.
-- **Health checks** — every `proxyCheckMinutes` (default 10, 1–1440) each enabled node is tested: CONNECT through its
-  inbound, then `GET https://api.prod.adaptionlabs.ai/api/v1/models?type=hosted` (no API key; any HTTP status counts
-  as reachable). Concurrency 8, timeout 8 s, latency recorded; `ok=false` nodes are not used until a later check
-  succeeds. Enabling or disabling a node regenerates the config, restarts the core and re-tests the enabled nodes.
+- **Health checks** — the periodic check every `proxyCheckMinutes` (default 10, 1–1440) only tests the nodes currently
+  bound to active APIs: CONNECT through the node's inbound, then
+  `GET https://api.prod.adaptionlabs.ai/api/v1/models?type=hosted` (no API key; any HTTP status counts as reachable).
+  The manual 测速 button tests **all** nodes, enabled or not — nodes without a main inbound are tested through a
+  temporary sing-box instance that is started once per run and torn down afterwards (concurrency 8, timeout 8 s,
+  latency recorded). An enabled node needs **two consecutive failures** to be auto-disabled (shown as 已停用（失效）);
+  a single failure only marks it unusable until a later check passes, and a success clears the failure count. If the
+  account's node dies mid-use, the precheck rebinds it to another usable node, and when no enabled node passes the
+  account goes direct with a dismissible warning banner on the Proxy tab. Enabling or disabling a node regenerates the
+  config, restarts the core and re-tests the changed nodes.
 - **Proxy tab** — subscription field (masked input), save & fetch / fetch again, enable toggle, check interval, custom
   core path, core status badge with install / restart / stop, alert banner and the active-API binding list.
+  Accounts and nodes currently carrying live requests show a green "使用中" badge and the accounts header shows
+  `正在使用 N / M`; binding chips highlight the ones in use right now.
   Node list: filter chips with live counts (all / enabled / usable / failed / untested / disabled), a name-or-type
-  search box, and a selection toolbar (selected count, enable selected, disable selected, select visible, clear).
+  search box, and a selection toolbar (selected count, enable selected, disable selected, delete selected with a
+  two-click confirm — disabled while a test is running — select visible, clear).
   Select nodes by clicking a row (Ctrl/⌘ toggles, Shift extends a range) or by dragging a marquee rectangle across the
   list. Enable/disable-one still uses the per-row checkbox; a selection is applied in one batch (`proxy.setNodes`) with
   a single config rebuild. Status is polled every 2.5 s.
-- **Files** — `~/.dsh/adaption-connect/proxy.json` (nodes, enabled flags, latency, assignments, alert; mode 0600),
+- **Deleted nodes** — deleting persists by fingerprint: a re-subscribe never pulls the same node back. Deleted nodes
+  are listed in a dedicated card with per-node and restore-all buttons (restored nodes start disabled and keep no test
+  state); the deleted list is capped at 500 entries.
+- **Files** — `~/.dsh/adaption-connect/proxy.json` (nodes, enabled flags, latency, assignments, alert, deleted
+  fingerprints, direct-fallback notice; mode 0600),
   `~/.dsh/adaption-connect/sing-box/config.json`, `~/.dsh/adaption-connect/sing-box/sing-box.log`,
   `~/.dsh/adaption-connect/bin/sing-box.exe` (Windows).
 - **Actions** — `proxy.save`, `proxy.refresh`, `proxy.test`, `proxy.toggleNode`, `proxy.setNodes`, `proxy.enableAll`,
-  `proxy.disableAll`, `proxy.installCore`, `proxy.start`, `proxy.restart`, `proxy.stop`.
+  `proxy.disableAll`, `proxy.deleteNodes`, `proxy.restoreNodes`, `proxy.clearNotice`, `proxy.installCore`, `proxy.start`,
+  `proxy.restart`, `proxy.stop`.
 
 ## Troubleshooting
 
@@ -271,14 +293,15 @@ dsh plugin --profile desktop add github:ssfly33/dsh-adaption-connect
 
 ### 代理节点池（sing-box）
 
-- **订阅**：按 UA `sing-box 1.14.13` 拉取原生 sing-box JSON，只保留节点 outbound（vless / vmess / hysteria2 / tuic / trojan / anytls / shadowsocks 等），丢掉分组、规则、DNS 和入站；节点保留原始显示名，内部 id 为 `n0…nN`。订阅链接以 `secret` 角色保存在 DSH 设置里，状态接口只回显主机名。**vmess TLS 自动修正**：sing-box 本身支持 vmess，但有些订阅给 vmess 节点标了 `tls.enabled: true` 而服务器实际只说明文 ws。每次拉取时会用一次 TLS 握手探测这些 vmess 节点：若服务器明确以明文回应（wrong version number / WRONG_VERSION_NUMBER 等），就关掉该节点的 TLS 标记并清掉旧的测速结果（会重新测速）；超时、网络错误或握手成功的节点不动。拉取完成后的提示会显示修正了多少个。
-- **内核**：固定 sing-box `v1.14.13`。首次使用时按平台下载并校验 SHA-256（见 `proxy.js` 的 `CORE_ASSETS`），解压到 `~/.dsh/adaption-connect/bin/sing-box(.exe)`；也可用「自定义 sing-box 路径」指向本机已有内核。生成的配置只包含每个启用节点一个 `mixed` 入站（`127.0.0.1` 随机端口）、每个入站一条到对应节点的路由规则、`final=direct` 与本地 DNS；启动前先跑 `sing-box check`，日志写到 `~/.dsh/adaption-connect/sing-box/sing-box.log`。
-- **绑定**：每个活跃 API Key（已启用且填了 Key 的账号）对应一个节点。粘性绑定：账号只要原节点仍「启用且可用」就保留；新账号或原节点失效时，按延迟从低到高取最快的空闲可用节点（并列按订阅原序）；空闲节点不足的账号直连 Adaption。可用节点数少于活跃 API 数时，代理页签显示「节点不足」告警横幅（列出可用数、活跃数和缺少数），补足可用节点后自动消失。
+- **订阅**：按 UA `sing-box 1.14.13` 拉取原生 sing-box JSON，只保留节点 outbound（vless / vmess / hysteria2 / tuic / trojan / anytls / shadowsocks 等），丢掉分组、规则、DNS 和入站；节点保留原始显示名，内部 id 为 `n0…nN`（两次拉取之间可能变化）。节点按稳定指纹（名称 + 类型 + 连接字段）跨拉取匹配：顺序变化、编号变化都不影响已保存的启用/测速状态，重复条目只保留第一个，已删除的节点即使订阅里再次出现也会被跳过。订阅链接以 `secret` 角色保存在 DSH 设置里，状态接口只回显主机名。**vmess TLS 自动修正**：sing-box 本身支持 vmess，但有些订阅给 vmess 节点标了 `tls.enabled: true` 而服务器实际只说明文 ws。每次拉取时会用一次 TLS 握手探测这些 vmess 节点：若服务器明确以明文回应（wrong version number / WRONG_VERSION_NUMBER 等），就关掉该节点的 TLS 标记并清掉旧的测速结果（会重新测速）；超时、网络错误或握手成功的节点不动。拉取完成后的提示会显示修正了多少个。
+- **内核**：固定 sing-box `v1.14.13`。首次使用时先并行测速（每个源取前 64KB 计时），从 GitHub 与内置镜像列表（`gh-proxy.com`、`ghproxy.net`、`ghfast.top`、`gh.llkk.cc`）里挑最快的可达源下载，逐源校验 SHA-256（见 `proxy.js` 的 `CORE_ASSETS`），成功后解压到 `~/.dsh/adaption-connect/bin/sing-box(.exe)`；也可用「自定义 sing-box 路径」指向本机已有内核。生成的配置只包含每个启用节点一个 `mixed` 入站（`127.0.0.1` 随机端口）、每个入站一条到对应节点的路由规则、`final=direct` 与本地 DNS；启动前先跑 `sing-box check`，日志写到 `~/.dsh/adaption-connect/sing-box/sing-box.log`。
+- **绑定**：每个活跃 API Key（已启用且填了 Key 的账号）对应一个节点。粘性绑定：账号只要原节点仍「启用且可用」就保留；新账号或原节点失效时，按延迟从低到高取最快的空闲可用节点（并列按订阅原序）；空闲节点不足的账号直连 Adaption。可用节点数少于活跃 API 数时，代理页签显示「节点不足」告警横幅（列出可用数、活跃数和缺少数），补足可用节点后自动消失。**启用预检**：账号从停用变为启用、或代理开启时新添加账号，会先测绑定的节点，不通就按「可用优先、延迟升序」逐个试其它已启用节点并换绑；全部不通则回退直连（原生 IP），并在代理页签显示可关闭的告警横幅。
 - **请求路径**：启用代理且该账号有可用节点时，请求的 `baseUrl` 指向插件内的本地 relay（`http://127.0.0.1:<随机端口>/p/<随机 token>/<accountId>/v1`）。relay 经该账号节点的 sing-box 入站用 CONNECT 隧道把请求流式（SSE）转发到 `https://api.prod.adaptionlabs.ai/api/v1`。没有可用节点（未启用 / 内核未运行 / 节点失效）时自动回退为直连。relay 的 token 每个进程随机生成，且只监听 `127.0.0.1`。
-- **定时检测**：默认每 10 分钟（`proxyCheckMinutes`，1–1440）检测一次全部已启用节点：经节点入站 CONNECT 后 `GET /api/v1/models?type=hosted`（不带 Key），有任意 HTTP 响应即算可达；并发 8、超时 8 秒，记录延迟。`ok=false` 的节点不再被绑定，直到下次检测恢复。勾选启用/停用节点会重建配置并重启内核，然后重新测速。
-- **代理页签**：订阅（密码框，回显只显示主机）、保存并拉取 / 重新拉取、启用代理、检测间隔（分钟）、自定义内核路径、内核状态与安装/重启/停止、告警横幅、活跃 API 绑定列表。节点区：带实时计数的筛选胶囊（全部 / 已启用 / 可用 / 失败 / 未测 / 已停用）、按名称或类型搜索的搜索框，以及选择工具条（已选数量、启用所选、停用所选、全选可见、清空选择）。选中节点的方式：点击行（Ctrl/⌘ 切换，Shift 连选），或在列表内拖动鼠标画框框选；行内复选框仍然是单独启用/停用。对所选节点点启用/停用会以一次批量操作（`proxy.setNodes`）生效，只重建一次配置。状态每 2.5 秒轮询一次。
-- **文件**：`~/.dsh/adaption-connect/proxy.json`（节点、启用、延迟、绑定、告警；权限 0600）、`~/.dsh/adaption-connect/sing-box/config.json`、`~/.dsh/adaption-connect/sing-box/sing-box.log`、`~/.dsh/adaption-connect/bin/sing-box.exe`。
-- **新增动作**：`proxy.save`、`proxy.refresh`、`proxy.test`、`proxy.toggleNode`、`proxy.setNodes`、`proxy.enableAll`、`proxy.disableAll`、`proxy.installCore`、`proxy.start`、`proxy.restart`、`proxy.stop`。
+- **定时检测**：默认每 10 分钟（`proxyCheckMinutes`，1–1440）只检测当前绑定给活跃 API 的节点：经节点入站 CONNECT 后 `GET /api/v1/models?type=hosted`（不带 Key），有任意 HTTP 响应即算可达。手动「测速」按钮则测试**所有**节点（含未启用）：没有主入站的节点会通过一次性的临时 sing-box 实例测速（每轮只起一次，测完即关，并发 8、超时 8 秒，记录延迟）。已启用节点要**连续失败 2 次**才会自动停用（显示为「已停用（失效）」）；单次失败只标记为不可用，等下次检测恢复，成功一次即清零失败计数。使用中节点失效时预检会自动换绑到其它可用节点；所有已启用节点都不通时回退直连并在代理页签提示。勾选启用/停用节点会重建配置并重启内核，然后重新测速。
+- **代理页签**：订阅（密码框，回显只显示主机）、保存并拉取 / 重新拉取、启用代理、检测间隔（分钟）、自定义内核路径、内核状态与安装/重启/停止、告警横幅、活跃 API 绑定列表。正在承载请求的账号和节点会显示绿色「使用中」徽标，账号页头部显示「正在使用 N / M」，绑定为使用中的高亮显示。节点区：带实时计数的筛选胶囊（全部 / 已启用 / 可用 / 失败 / 未测 / 已停用）、按名称或类型搜索的搜索框，以及选择工具条（已选数量、启用所选、停用所选、删除所选（二次点击确认，测速进行时禁用）、全选可见、清空选择）。选中节点的方式：点击行（Ctrl/⌘ 切换，Shift 连选），或在列表内拖动鼠标画框框选；行内复选框仍然是单独启用/停用。对所选节点点启用/停用会以一次批量操作（`proxy.setNodes`）生效，只重建一次配置。状态每 2.5 秒轮询一次。
+- **文件**：`~/.dsh/adaption-connect/proxy.json`（节点、启用、延迟、绑定、告警、已删除节点指纹、直连回退提示；权限 0600）、`~/.dsh/adaption-connect/sing-box/config.json`、`~/.dsh/adaption-connect/sing-box/sing-box.log`、`~/.dsh/adaption-connect/bin/sing-box.exe`。
+- **已删除节点**：删除按指纹持久生效——重新订阅不会拉回相同节点。已删除节点单独一张卡片展示，支持逐个恢复和全部恢复（恢复后为停用状态、不带测速结果）；最多保留 500 条。
+- **新增动作**：`proxy.save`、`proxy.refresh`、`proxy.test`、`proxy.toggleNode`、`proxy.setNodes`、`proxy.enableAll`、`proxy.disableAll`、`proxy.deleteNodes`、`proxy.restoreNodes`、`proxy.clearNotice`、`proxy.installCore`、`proxy.start`、`proxy.restart`、`proxy.stop`。
 - **常见问题**：内核下载失败时（需访问 GitHub），可手动下载 sing-box `1.14.13` 并把路径填到「自定义 sing-box 路径」；出现「节点不足」时先测速、多启用一些节点，或停用不用的账号；没有节点的账号会自动直连。
 
 ### 限流与账号切换

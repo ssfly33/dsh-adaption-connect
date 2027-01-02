@@ -13,7 +13,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { chmod, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import net from 'node:net'
@@ -27,6 +27,13 @@ const UPSTREAM_PATH = '/api/v1/models?type=hosted'
 const GROUP_OUTBOUND_TYPES = new Set(['direct', 'block', 'dns', 'selector', 'urltest'])
 const TEST_CONCURRENCY = 8
 const TEST_TIMEOUT_MS = 8000
+const PRECHECK_TIMEOUT_MS = 6000
+// Download mirrors for the pinned sing-box release. '' = official GitHub. Before downloading,
+// every mirror is probed in parallel with a small ranged GET; the fastest reachable one is used
+// first and dead ones are skipped automatically.
+const CORE_MIRRORS = ['', 'https://gh-proxy.com', 'https://ghproxy.net', 'https://ghfast.top', 'https://gh.llkk.cc']
+const MIRROR_PROBE_BYTES = 65536
+const MIRROR_PROBE_TIMEOUT_MS = 6000
 // A TLS client talking to a plaintext server fails with one of these messages. OpenSSL / Go use
 // "wrong version number", BoringSSL (Electron's Node) reports "WRONG_VERSION_NUMBER".
 const PLAINTEXT_TLS_ERROR = /wrong[ _]version[ _]number|not look like a TLS handshake|packet[ _]length[ _]too[ _]long|http[ _]request|record layer/i
@@ -147,6 +154,79 @@ export function displayOrder(nodes) {
     else rest.push(node)
   }
   return [...good, ...rest]
+}
+
+/**
+ * Stable identity of a node across subscription refreshes: name + type + connection fields,
+ * excluding the positional tag (n0, n1…) and grouping hops. The same node keeps one fingerprint
+ * no matter where it appears in the subscription, so deletion and state merge are name-position
+ * independent.
+ */
+export function nodeFingerprint(node) {
+  const config = node?.config && typeof node.config === 'object' ? node.config : {}
+  const { tag, detour, 'dialer-proxy': dialerProxy, ...rest } = config
+  return createHash('sha1').update(JSON.stringify([node?.name ?? '', node?.type ?? '', rest])).digest('hex')
+}
+
+/**
+ * Merge a freshly parsed subscription into the stored node list.
+ * - Nodes are matched by fingerprint, so renamed or re-ordered nodes keep their state.
+ * - Duplicate fingerprints inside one subscription are skipped (first occurrence wins).
+ * - Fingerprints listed in `deletedFps` are dropped (persistent deletion across refreshes).
+ * - Fingerprints in `resetFps` (TLS-repaired nodes) get their ok/latency cleared for a re-test.
+ * Returns { nodes, idMap } where idMap maps changed old node ids to their new ids.
+ */
+export function mergeSubscriptionNodes(oldNodes, parsed, deletedFps, resetFps) {
+  const deleted = new Set(Array.isArray(deletedFps) ? deletedFps : [])
+  const reset = resetFps instanceof Set ? resetFps : null
+  const oldByFp = new Map((Array.isArray(oldNodes) ? oldNodes : []).map((n) => [n.fingerprint || nodeFingerprint(n), n]))
+  const seen = new Set()
+  const nodes = []
+  const idMap = {}
+  for (const fresh of Array.isArray(parsed) ? parsed : []) {
+    const fp = nodeFingerprint(fresh)
+    if (deleted.has(fp) || seen.has(fp)) continue
+    seen.add(fp)
+    const old = oldByFp.get(fp)
+    const node = {
+      id: fresh.id,
+      name: fresh.name,
+      type: fresh.type,
+      config: fresh.config,
+      fingerprint: fp,
+      enabled: old ? old.enabled === true : false,
+      ok: old && !(reset && reset.has(fp)) ? old.ok : null,
+      latencyMs: old && !(reset && reset.has(fp)) ? old.latencyMs : null,
+      checkedAt: old ? old.checkedAt || 0 : 0,
+      fails: old ? Number(old.fails) || 0 : 0,
+      autoDisabled: old ? old.autoDisabled === true : false,
+    }
+    if (old && old.id !== fresh.id) idMap[old.id] = fresh.id
+    nodes.push(node)
+  }
+  return { nodes, idMap }
+}
+
+/**
+ * Apply one probe result to a node. Two consecutive failures auto-disable an enabled node
+ * (marks autoDisabled and turns it off); a success clears the failure counter. Returns true
+ * when this call auto-disabled the node.
+ */
+export function applyTestResult(node, ok, latencyMs, now = Date.now()) {
+  node.ok = ok === true
+  node.latencyMs = node.ok ? (typeof latencyMs === 'number' ? latencyMs : null) : null
+  node.checkedAt = now
+  if (node.ok) {
+    node.fails = 0
+    return false
+  }
+  node.fails = (Number(node.fails) || 0) + 1
+  if (node.fails >= 2 && node.enabled === true && node.autoDisabled !== true) {
+    node.enabled = false
+    node.autoDisabled = true
+    return true
+  }
+  return false
 }
 
 /**
@@ -298,9 +378,14 @@ export class CoreManager {
     this.logger = options.logger
     this.status = 'stopped'
     this.lastError = ''
+    this.lastMirror = ''
     this.version = CORE_VERSION
     this.child = null
     this.logStream = null
+  }
+
+  warn(message) {
+    try { this.logger?.warn?.(message) } catch { /* logging must never break requests */ }
   }
 
   binaryPath() {
@@ -318,29 +403,106 @@ export class CoreManager {
     const key = `${process.platform}-${process.arch}`
     const asset = CORE_ASSETS[key]
     if (!asset) throw new Error(`没有适用于 ${key} 的 sing-box 二进制`)
-    onProgress?.(`下载 sing-box ${CORE_VERSION}…`)
-    const url = `https://github.com/SagerNet/sing-box/releases/download/v${CORE_VERSION}/${asset.file}`
-    const response = await fetch(url, { headers: { 'User-Agent': `dsh-adaption-pool/${CORE_VERSION}` }, redirect: 'follow' })
-    if (!response.ok) throw new Error(`下载 sing-box 失败：HTTP ${response.status}`)
-    const buf = Buffer.from(await response.arrayBuffer())
-    const digest = createHash('sha256').update(buf).digest('hex')
-    if (digest !== asset.sha256) throw new Error('sing-box 下载校验失败（SHA256 不匹配）')
-    onProgress?.('解压 sing-box…')
-    const binary = asset.file.endsWith('.zip')
-      ? extractFromZip(buf, /(^|\/)sing-box(\.exe)?$/)
-      : extractFromTarGz(buf, /(^|\/)sing-box$/)
-    if (!binary || binary.length === 0) throw new Error('sing-box 压缩包中没有找到可执行文件')
-    const target = this.binaryPath()
-    await mkdir(dirname(target), { recursive: true })
-    await writeFile(target, binary, { mode: 0o755 })
-    if (process.platform !== 'win32') { try { await chmod(target, 0o755) } catch { /* best effort */ } }
-    return target
+    const mirrors = await this.rankMirrors(asset.file, onProgress)
+    const target = `https://github.com/SagerNet/sing-box/releases/download/v${CORE_VERSION}/${asset.file}`
+    let lastError = null
+    for (const mirror of mirrors) {
+      const host = mirror === '' ? 'github.com' : new URL(mirror).host
+      try {
+        onProgress?.(mirror === '' ? `从 GitHub（直连）下载 sing-box ${CORE_VERSION}…` : `从镜像 ${host} 下载 sing-box ${CORE_VERSION}…`)
+        const response = await fetch(mirror === '' ? target : `${mirror}/${target}`, {
+          headers: { 'User-Agent': `dsh-adaption-pool/${CORE_VERSION}` },
+          redirect: 'follow',
+        })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const buf = Buffer.from(await response.arrayBuffer())
+        const digest = createHash('sha256').update(buf).digest('hex')
+        if (digest !== asset.sha256) throw new Error('SHA256 校验不匹配')
+        onProgress?.('解压 sing-box…')
+        const binary = asset.file.endsWith('.zip')
+          ? extractFromZip(buf, /(^|\/)sing-box(\.exe)?$/)
+          : extractFromTarGz(buf, /(^|\/)sing-box$/)
+        if (!binary || binary.length === 0) throw new Error('sing-box 压缩包中没有找到可执行文件')
+        const path = this.binaryPath()
+        await mkdir(dirname(path), { recursive: true })
+        await writeFile(path, binary, { mode: 0o755 })
+        if (process.platform !== 'win32') { try { await chmod(path, 0o755) } catch { /* best effort */ } }
+        this.lastMirror = host
+        return path
+      } catch (error) {
+        lastError = error
+        this.warn(`dsh-adaption-pool: download via ${host} failed: ${error?.message ?? error}`)
+      }
+    }
+    throw new Error(`下载 sing-box 失败：所有下载源（GitHub 与镜像）均不可用（最后错误：${String(lastError?.message ?? lastError).slice(0, 200)}）。可在代理设置中手动填写 sing-box 程序路径`)
+  }
+
+  /**
+   * Probe every mirror with a small ranged GET in parallel and return the reachable ones
+   * ordered fast → slow ('' = official GitHub first-class entry).
+   */
+  async rankMirrors(assetFile, onProgress) {
+    const target = `https://github.com/SagerNet/sing-box/releases/download/v${CORE_VERSION}/${assetFile}`
+    onProgress?.(`正在测速 ${CORE_MIRRORS.length} 个下载源…`)
+    const probed = await Promise.all(CORE_MIRRORS.map(async (mirror) => {
+      const started = Date.now()
+      try {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), MIRROR_PROBE_TIMEOUT_MS)
+        const response = await fetch(mirror === '' ? target : `${mirror}/${target}`, {
+          headers: { 'User-Agent': `dsh-adaption-pool/${CORE_VERSION}`, Range: `bytes=0-${MIRROR_PROBE_BYTES - 1}` },
+          redirect: 'follow',
+          signal: controller.signal,
+        })
+        if (!response.ok && response.status !== 206) throw new Error(`HTTP ${response.status}`)
+        await response.arrayBuffer()
+        clearTimeout(timer)
+        return { mirror, ms: Date.now() - started }
+      } catch {
+        return null
+      }
+    }))
+    const ok = probed.filter(Boolean).sort((a, b) => a.ms - b.ms).map((r) => r.mirror)
+    if (ok.length === 0) {
+      throw new Error('所有下载源（GitHub 与镜像）均无法访问，请检查网络，或在代理设置中手动填写 sing-box 程序路径')
+    }
+    const best = ok[0] === '' ? 'github.com' : new URL(ok[0]).host
+    onProgress?.(`测速完成：${ok.length} 个下载源可用，优先使用 ${best}`)
+    return ok
   }
 
   async check(configPath) {
     const bin = await this.ensureInstalled()
     const result = await runProcess(bin, ['check', '-c', configPath], 20000)
     if (result.code !== 0) throw new Error(`sing-box 配置校验失败：${(result.stderr || result.stdout || '').trim().slice(-300)}`)
+  }
+
+  /** Start an extra sing-box process for out-of-band testing, independent of the main core. */
+  async startTemporary(configPath, readyPort) {
+    const bin = await this.ensureInstalled()
+    const child = spawn(bin, ['run', '-c', configPath], { cwd: dirname(configPath), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    child.on('error', () => { /* exit handling below covers failures */ })
+    let stderrTail = ''
+    child.stderr?.on('data', (chunk) => { stderrTail = (stderrTail + chunk.toString()).slice(-2000) })
+    const deadline = Date.now() + 8000
+    for (;;) {
+      try { await tcpProbe(readyPort); break } catch { /* not yet */ }
+      if (Date.now() > deadline) {
+        try { child.kill() } catch { /* gone */ }
+        throw new Error(`临时检测内核启动超时${stderrTail.trim() ? `：${stderrTail.trim().slice(-200)}` : ''}`)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120))
+    }
+    return child
+  }
+
+  async stopTemporary(child) {
+    if (!child) return
+    try { child.kill() } catch { /* gone */ }
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch { /* gone */ } resolve() }, 1500)
+      child.once('exit', () => { clearTimeout(timer); resolve() })
+    })
   }
 
   async start(configPath, readyPort) {
@@ -543,7 +705,7 @@ export class ProxyPool {
     this.getAccounts = options.getAccounts
     this.logger = options.logger
     this.core = new CoreManager({ dir: this.dir, getConfig: this.getConfig, logger: this.logger })
-    this.state = { nodes: [], fetchedAt: 0, fetchError: '', assignments: {}, alert: null, checkedAt: 0, tlsRepaired: 0, tlsRepairNote: '' }
+    this.state = { nodes: [], fetchedAt: 0, fetchError: '', assignments: {}, alert: null, checkedAt: 0, tlsRepaired: 0, tlsRepairNote: '', deleted: [], nodeNotice: null }
     this.ports = new Map()
     this.relayPort = 0
     this.relayToken = randomBytes(16).toString('hex')
@@ -580,6 +742,8 @@ export class ProxyPool {
       checkedAt: this.state.checkedAt,
       tlsRepaired: this.state.tlsRepaired,
       tlsRepairNote: this.state.tlsRepairNote,
+      deleted: this.state.deleted,
+      nodeNotice: this.state.nodeNotice,
     }, null, 2)
     this.saveChain = this.saveChain.then(async () => {
       await mkdir(dirname(this.file), { recursive: true })
@@ -602,10 +766,13 @@ export class ProxyPool {
             name: String(n.name ?? n.id),
             type: String(n.type ?? ''),
             config: n.config,
+            fingerprint: typeof n.fingerprint === 'string' && n.fingerprint !== '' ? n.fingerprint : nodeFingerprint(n),
             enabled: n.enabled === true,
             ok: typeof n.ok === 'boolean' ? n.ok : null,
             latencyMs: typeof n.latencyMs === 'number' ? n.latencyMs : null,
             checkedAt: Number(n.checkedAt) || 0,
+            fails: Number(n.fails) || 0,
+            autoDisabled: n.autoDisabled === true,
           }))
         this.state.fetchedAt = Number(raw.fetchedAt) || 0
         this.state.fetchError = typeof raw.fetchError === 'string' ? raw.fetchError : ''
@@ -613,6 +780,13 @@ export class ProxyPool {
         this.state.checkedAt = Number(raw.checkedAt) || 0
         this.state.tlsRepaired = Number(raw.tlsRepaired) || 0
         this.state.tlsRepairNote = typeof raw.tlsRepairNote === 'string' ? raw.tlsRepairNote : ''
+        this.state.deleted = Array.isArray(raw.deleted)
+          ? raw.deleted
+            .filter((d) => d && typeof d.fp === 'string' && d.fp !== '' && d.config && typeof d.config === 'object')
+            .slice(0, 500)
+            .map((d) => ({ fp: d.fp, name: String(d.name ?? ''), type: String(d.type ?? ''), config: d.config, deletedAt: Number(d.deletedAt) || 0 }))
+          : []
+        this.state.nodeNotice = raw.nodeNotice && typeof raw.nodeNotice === 'object' && typeof raw.nodeNotice.message === 'string' ? raw.nodeNotice : null
       }
     } catch { /* first run */ }
     this.recompute()
@@ -750,28 +924,16 @@ export class ProxyPool {
     let repaired = { checked: 0, repaired: 0, fixed: [], sampleError: '' }
     try { repaired = await repairPlaintextTls(parsed) } catch { /* probing must never break a refresh */ }
     const fixedNames = new Set(repaired.fixed || [])
-    const oldNameById = new Map(this.state.nodes.map((n) => [n.id, n.name]))
-    const oldByName = new Map(this.state.nodes.map((n) => [n.name, n]))
-    const newIdByName = new Map(parsed.map((n) => [n.name, n.id]))
-    const remapped = {}
+    const resetFps = new Set(parsed.filter((n) => fixedNames.has(n.name)).map((n) => nodeFingerprint(n)))
+    const merged = mergeSubscriptionNodes(this.state.nodes, parsed, this.state.deleted.map((d) => d.fp), resetFps)
+    const assignments = {}
     for (const [accountId, nodeId] of Object.entries(this.state.assignments || {})) {
-      const name = oldNameById.get(nodeId)
-      if (name && newIdByName.has(name)) remapped[accountId] = newIdByName.get(name)
+      const mapped = merged.idMap[nodeId]
+      if (mapped) assignments[accountId] = mapped
+      else if (merged.nodes.some((n) => n.id === nodeId)) assignments[accountId] = nodeId
     }
-    this.state.assignments = remapped
-    this.state.nodes = parsed.map((n) => {
-      const old = oldByName.get(n.name)
-      return {
-        id: n.id,
-        name: n.name,
-        type: n.type,
-        config: n.config,
-        enabled: old ? old.enabled : false,
-        ok: old && !fixedNames.has(n.name) ? old.ok : null,
-        latencyMs: old && !fixedNames.has(n.name) ? old.latencyMs : null,
-        checkedAt: old ? old.checkedAt : 0,
-      }
-    })
+    this.state.assignments = assignments
+    this.state.nodes = merged.nodes
     this.state.fetchedAt = Date.now()
     this.state.fetchError = ''
     this.state.tlsRepaired = repaired.repaired || 0
@@ -779,8 +941,8 @@ export class ProxyPool {
     this.recompute()
     await this.persist()
     if (this.enabled) await this.applyCoreConfig()
-    if (this.state.nodes.some((n) => n.enabled)) this.startTest()
-    return { nodes: this.state.nodes.length, enabled: this.state.nodes.filter((n) => n.enabled).length, tlsRepaired: this.state.tlsRepaired }
+    this.startTest()
+    return { nodes: this.state.nodes.length, enabled: this.state.nodes.filter((n) => n.enabled).length, deleted: this.state.deleted.length, tlsRepaired: this.state.tlsRepaired }
   }
 
   async setNodeEnabled(nodeId, enabled) {
@@ -788,28 +950,32 @@ export class ProxyPool {
     if (!node) throw new Error('节点不存在')
     if (node.enabled === !!enabled) return { changed: false }
     node.enabled = !!enabled
-    if (node.enabled) { node.ok = null; node.latencyMs = null }
+    if (node.enabled) { node.ok = null; node.latencyMs = null; node.fails = 0; node.autoDisabled = false }
     this.recompute()
     await this.persist()
     if (this.enabled) {
       await this.applyCoreConfig()
-      if (node.enabled) this.startTest()
+      if (node.enabled) this.startTestNodes([node.id])
     }
     return { changed: true }
   }
 
   async setAllEnabled(enabled) {
+    const changed = []
     for (const node of this.state.nodes) {
       if (node.enabled !== !!enabled) {
         node.enabled = !!enabled
-        if (enabled) { node.ok = null; node.latencyMs = null }
+        if (enabled) {
+          node.ok = null; node.latencyMs = null; node.fails = 0; node.autoDisabled = false
+          changed.push(node.id)
+        }
       }
     }
     this.recompute()
     await this.persist()
     if (this.enabled) {
       await this.applyCoreConfig()
-      if (enabled) this.startTest()
+      if (enabled && changed.length > 0) this.startTestNodes(changed)
     }
     return { enabled: this.state.nodes.filter((n) => n.enabled).length }
   }
@@ -817,66 +983,296 @@ export class ProxyPool {
   /** Enable or disable many nodes at once with a single config rebuild / core restart. */
   async setNodesEnabled(nodeIds, enabled) {
     const wanted = new Set((Array.isArray(nodeIds) ? nodeIds : []).map(String))
-    let changed = 0
+    const changed = []
     for (const node of this.state.nodes) {
       if (!wanted.has(node.id) || node.enabled === !!enabled) continue
       node.enabled = !!enabled
-      if (node.enabled) { node.ok = null; node.latencyMs = null }
-      changed++
+      if (node.enabled) {
+        node.ok = null; node.latencyMs = null; node.fails = 0; node.autoDisabled = false
+        changed.push(node.id)
+      }
     }
-    if (changed === 0) return { changed: 0 }
+    if (changed.length === 0 && !Array.from(wanted).some((id) => this.state.nodes.some((n) => n.id === id && n.enabled === !!enabled && n.autoDisabled))) return { changed: 0 }
+    for (const node of this.state.nodes) {
+      if (wanted.has(node.id) && node.autoDisabled) { node.fails = 0; node.autoDisabled = false }
+    }
     this.recompute()
     await this.persist()
     if (this.enabled) {
       await this.applyCoreConfig()
-      if (enabled && this.state.nodes.some((n) => n.enabled && n.ok === null)) this.startTest()
+      if (enabled && changed.length > 0) this.startTestNodes(changed)
     }
-    return { changed }
+    return { changed: changed.length }
+  }
+
+  /* ---------------------------------------------------------- node list */
+
+  /**
+   * Remove nodes from the list and remember their fingerprints, so subscription refreshes skip
+   * identical nodes (persistent deletion). Restoring is possible until the record is trimmed.
+   */
+  async deleteNodes(nodeIds) {
+    const wanted = new Set((Array.isArray(nodeIds) ? nodeIds : []).map(String))
+    if (wanted.size === 0) return { deleted: 0 }
+    const removed = []
+    const kept = []
+    for (const node of this.state.nodes) {
+      if (wanted.has(node.id)) removed.push(node)
+      else kept.push(node)
+    }
+    if (removed.length === 0) return { deleted: 0 }
+    const removedFps = new Set(removed.map((n) => n.fingerprint || nodeFingerprint(n)))
+    const deleted = this.state.deleted.filter((d) => !removedFps.has(d.fp))
+    for (const node of removed) {
+      deleted.push({ fp: node.fingerprint || nodeFingerprint(node), name: node.name, type: node.type, config: node.config, deletedAt: Date.now() })
+    }
+    while (deleted.length > 500) deleted.shift()
+    this.state.deleted = deleted
+    const removedIds = new Set(removed.map((n) => n.id))
+    const assignments = {}
+    for (const [accountId, nodeId] of Object.entries(this.state.assignments || {})) {
+      if (!removedIds.has(nodeId)) assignments[accountId] = nodeId
+    }
+    this.state.assignments = assignments
+    this.state.nodes = kept
+    this.recompute()
+    await this.persist()
+    if (this.enabled) await this.applyCoreConfig()
+    return { deleted: removed.length }
+  }
+
+  /** Put previously deleted nodes back into the list (disabled, untested). */
+  async restoreNodes(fps) {
+    const wanted = new Set((Array.isArray(fps) ? fps : []).map(String))
+    if (wanted.size === 0) return { restored: 0 }
+    const restored = []
+    const keptDeleted = []
+    for (const record of this.state.deleted) {
+      if (wanted.has(record.fp) && record.config) {
+        restored.push({
+          id: `r${randomBytes(4).toString('hex')}`,
+          name: record.name,
+          type: record.type,
+          config: record.config,
+          fingerprint: record.fp,
+          enabled: false,
+          ok: null,
+          latencyMs: null,
+          checkedAt: 0,
+          fails: 0,
+          autoDisabled: false,
+        })
+      } else {
+        keptDeleted.push(record)
+      }
+    }
+    if (restored.length === 0) return { restored: 0 }
+    this.state.deleted = keptDeleted
+    this.state.nodes = [...this.state.nodes, ...restored]
+    this.recompute()
+    await this.persist()
+    return { restored: restored.length }
   }
 
   /* ---------------------------------------------------------- testing */
 
   startTest() {
     if (this.testing.running) return { started: false }
-    this.testEnabled().catch((error) => this.warn(`dsh-adaption-pool: proxy test: ${error?.message ?? error}`))
+    this.testAll().catch((error) => this.warn(`dsh-adaption-pool: proxy test: ${error?.message ?? error}`))
     return { started: true }
   }
 
-  async testEnabled() {
+  /** Fire-and-forget test of specific nodes (used right after enabling them). */
+  startTestNodes(nodeIds) {
+    if (this.testing.running) return { started: false }
+    this.testNodes(nodeIds).catch((error) => this.warn(`dsh-adaption-pool: proxy test: ${error?.message ?? error}`))
+    return { started: true }
+  }
+
+  /**
+   * Manual test: every node, enabled or not. Nodes without a main inbound (disabled nodes, or
+   * the whole list while the proxy core is off) are served by a temporary second sing-box
+   * process. Consecutive failures auto-disable enabled nodes (applyTestResult).
+   */
+  async testAll() {
     if (this.testing.running) return { skipped: true }
-    if (!this.enabled) throw new Error('代理未启用')
-    if (this.core.status !== 'running') throw new Error('代理内核未运行')
-    const nodes = this.state.nodes.filter((n) => n.enabled)
-    this.testing = { running: true, done: 0, total: nodes.length }
+    const nodes = [...this.state.nodes]
+    if (nodes.length === 0) return { total: 0, usable: 0 }
+    const mainAlive = this.enabled && this.core.status === 'running'
+    const pairs = nodes.map((node) => ({ node, port: mainAlive ? this.ports.get(node.id) : undefined }))
+    await this.runTests(pairs)
+    this.state.checkedAt = Date.now()
+    await this.persist()
+    return { total: nodes.length, usable: this.state.nodes.filter((n) => n.ok === true).length }
+  }
+
+  /** Periodic check: only the nodes currently assigned to active accounts. */
+  async testAssigned() {
+    if (this.testing.running) return { skipped: true }
+    const assignedIds = new Set(Object.values(this.state.assignments || {}).map(String))
+    const pairs = this.state.nodes
+      .filter((n) => assignedIds.has(n.id))
+      .map((node) => ({ node, port: this.enabled && this.core.status === 'running' ? this.ports.get(node.id) : undefined }))
+    if (pairs.length === 0) return { total: 0, usable: 0 }
+    await this.runTests(pairs)
+    this.state.checkedAt = Date.now()
+    await this.persist()
+    return { total: pairs.length, usable: this.state.nodes.filter((n) => n.ok === true).length }
+  }
+
+  /** Test a specific subset (e.g. the nodes just enabled). */
+  async testNodes(nodeIds) {
+    if (this.testing.running) return { skipped: true }
+    const wanted = new Set((Array.isArray(nodeIds) ? nodeIds : []).map(String))
+    const pairs = this.state.nodes
+      .filter((n) => wanted.has(n.id))
+      .map((node) => ({ node, port: this.enabled && this.core.status === 'running' ? this.ports.get(node.id) : undefined }))
+    if (pairs.length === 0) return { total: 0 }
+    await this.runTests(pairs)
+    await this.persist()
+    return { total: pairs.length }
+  }
+
+  /**
+   * Probe node:port pairs with a small worker pool; results always go through applyTestResult so
+   * failure counting / auto-disable stays consistent. Nodes whose port is unknown and that the
+   * temporary core could not serve are left untouched instead of being marked failed.
+   */
+  async runTests(pairs) {
+    if (pairs.length === 0) return
+    this.testing = { running: true, done: 0, total: pairs.length }
+    let rigChild = null
+    const rigPorts = new Map()
+    let pendingRebuild = false
     try {
+      const indirect = pairs.filter((p) => !p.port)
+      if (indirect.length > 0) {
+        try {
+          const bin = await this.core.ensureInstalled((message) => { this.installing.message = message })
+          if (!bin) throw new Error('sing-box 未安装')
+          const ports = await allocatePorts(indirect.length)
+          const config = buildSingBoxConfig(indirect.map((p) => ({ id: p.node.id, config: p.node.config })), ports)
+          const configPath = join(this.dir, 'sing-box', 'config.test.json')
+          await mkdir(dirname(configPath), { recursive: true })
+          await writeFile(configPath, JSON.stringify(config, null, 2), { mode: 0o600 })
+          await this.core.check(configPath)
+          rigChild = await this.core.startTemporary(configPath, ports[0])
+          for (const [i, p] of indirect.entries()) rigPorts.set(p.node.id, ports[i])
+        } catch (error) {
+          this.warn(`dsh-adaption-pool: temporary test core: ${error?.message ?? error}`)
+        }
+      }
       let cursor = 0
       const worker = async () => {
-        while (cursor < nodes.length) {
-          const node = nodes[cursor++]
-          const port = this.ports.get(node.id)
+        while (cursor < pairs.length) {
+          const pair = pairs[cursor++]
+          const port = pair.port ?? rigPorts.get(pair.node.id)
+          if (!port) { this.testing.done++; continue }
+          const started = Date.now()
           let ok = false
-          let latencyMs = null
-          if (port) {
-            const started = Date.now()
-            try {
-              await testThroughProxy(port, TEST_TIMEOUT_MS)
-              ok = true
-              latencyMs = Date.now() - started
-            } catch { ok = false }
-          }
-          node.ok = ok
-          node.latencyMs = ok ? latencyMs : null
-          node.checkedAt = Date.now()
+          try {
+            await testThroughProxy(port, TEST_TIMEOUT_MS)
+            ok = true
+          } catch { ok = false }
+          if (applyTestResult(pair.node, ok, ok ? Date.now() - started : null, Date.now())) pendingRebuild = true
           this.testing.done++
           this.recompute()
         }
       }
-      await Promise.all(Array.from({ length: Math.max(1, Math.min(TEST_CONCURRENCY, nodes.length)) }, worker))
-      this.state.checkedAt = Date.now()
-      await this.persist()
-      return { total: nodes.length, usable: nodes.filter((n) => n.ok === true).length }
+      await Promise.all(Array.from({ length: Math.max(1, Math.min(TEST_CONCURRENCY, pairs.length)) }, worker))
     } finally {
+      if (rigChild) await this.core.stopTemporary(rigChild).catch(() => {})
+      try { await rm(join(this.dir, 'sing-box', 'config.test.json'), { force: true }) } catch { /* ignore */ }
       this.testing.running = false
+    }
+    if (pendingRebuild) {
+      this.warn('dsh-adaption-pool: nodes failed twice, auto-disabled and rebuilding core')
+      try { if (this.enabled) await this.applyCoreConfig() } catch { /* status carries the error */ }
+    }
+  }
+
+  /* ---------------------------------------------------------- precheck */
+
+  setNodeNotice(message, accountId) {
+    this.state.nodeNotice = { message, accountId, at: Date.now() }
+  }
+
+  clearNodeNotice() {
+    this.state.nodeNotice = null
+  }
+
+  /**
+   * Called before an account starts being used: probe its assigned node; when that fails walk
+   * the other enabled nodes (usable-first, then by latency) until one passes, and rebind the
+   * account to it. When nothing passes the account falls back to the direct native IP with a
+   * notice the UI can show. Never throws.
+   */
+  async precheckAccount(accountId) {
+    try {
+      const account = (this.getAccounts?.() ?? []).find((a) => a && a.id === accountId)
+      if (!account || !account.enabled || typeof account.apiKey !== 'string' || account.apiKey === '') {
+        return { mode: 'direct', reason: 'account_inactive' }
+      }
+      if (!this.enabled) return { mode: 'direct', reason: 'proxy_disabled' }
+      if (this.testing.running) return { mode: 'unknown', reason: 'testing' }
+      if (this.core.status !== 'running') {
+        try {
+          await this.applyCoreConfig()
+        } catch (error) {
+          this.setNodeNotice(`代理内核启动失败，账号「${account.name || account.id}」暂时直连：${String(error?.message ?? error).slice(0, 160)}`, accountId)
+          return { mode: 'direct', reason: 'core_error' }
+        }
+        if (this.core.status !== 'running') return { mode: 'direct', reason: 'core_error' }
+      }
+      this.recompute()
+      const assignedId = this.state.assignments[accountId]
+      const enabledNodes = this.state.nodes.filter((n) => n.enabled)
+      const byId = new Map(enabledNodes.map((n) => [n.id, n]))
+      const candidates = []
+      const push = (node) => {
+        if (node && !candidates.includes(node) && candidates.length < 5) candidates.push(node)
+      }
+      push(assignedId ? byId.get(assignedId) : null)
+      for (const node of [...enabledNodes].sort((x, y) =>
+        ((x.ok === true ? 0 : 1) - (y.ok === true ? 0 : 1)) || ((x.latencyMs ?? Infinity) - (y.latencyMs ?? Infinity)))) {
+        push(node)
+      }
+      if (candidates.length === 0) {
+        this.setNodeNotice(`没有已启用的节点，账号「${account.name || account.id}」直连（原生 IP）`, accountId)
+        return { mode: 'direct', reason: 'no_enabled_nodes' }
+      }
+      let usable = null
+      for (const node of candidates) {
+        const port = this.ports.get(node.id)
+        if (!port) continue
+        const started = Date.now()
+        let ok = false
+        try {
+          await testThroughProxy(port, PRECHECK_TIMEOUT_MS)
+          ok = true
+        } catch { ok = false }
+        if (applyTestResult(node, ok, ok ? Date.now() - started : null, Date.now())) {
+          try { if (this.enabled) await this.applyCoreConfig() } catch { /* status carries the error */ }
+          this.recompute()
+        }
+        if (ok) { usable = node; break }
+      }
+      if (usable) {
+        const switched = this.state.assignments[accountId] !== usable.id
+        if (switched) {
+          this.state.assignments[accountId] = usable.id
+          this.recompute()
+        }
+        this.clearNodeNotice()
+        await this.persist()
+        return { mode: 'proxy', nodeId: usable.id, nodeName: usable.name, latencyMs: usable.latencyMs, switched }
+      }
+      this.setNodeNotice(`所有已启用节点均不可用，账号「${account.name || account.id}」已回退直连（原生 IP）`, accountId)
+      await this.persist()
+      return { mode: 'direct', reason: 'no_usable_nodes' }
+    } catch (error) {
+      this.warn(`dsh-adaption-pool: precheck failed: ${error?.message ?? error}`)
+      return { mode: 'unknown', reason: 'error' }
     }
   }
 
@@ -897,8 +1293,8 @@ export class ProxyPool {
     this.timer = setInterval(() => {
       if (this.disposed) return
       if (!this.enabled || this.core.status !== 'running' || this.testing.running) return
-      if (!this.state.nodes.some((n) => n.enabled)) return
-      this.testEnabled().catch((error) => this.warn(`dsh-adaption-pool: periodic proxy test: ${error?.message ?? error}`))
+      if (Object.keys(this.state.assignments || {}).length === 0) return
+      this.testAssigned().catch((error) => this.warn(`dsh-adaption-pool: periodic proxy test: ${error?.message ?? error}`))
     }, minutes * 60_000)
     this.timer.unref?.()
   }
@@ -941,10 +1337,12 @@ export class ProxyPool {
         tlsRepaired: this.state.tlsRepaired || 0,
         tlsRepairNote: this.state.tlsRepairNote || '',
       },
-      core: { status: this.core.status, version: this.core.version, lastError: this.core.lastError },
+      core: { status: this.core.status, version: this.core.version, lastError: this.core.lastError, mirror: this.core.lastMirror },
       nodes: displayOrder(this.state.nodes).map((n) => ({
-        id: n.id, name: n.name, type: n.type, enabled: n.enabled, ok: n.ok, latencyMs: n.latencyMs, checkedAt: n.checkedAt,
+        id: n.id, name: n.name, type: n.type, enabled: n.enabled, ok: n.ok, latencyMs: n.latencyMs, checkedAt: n.checkedAt, fails: n.fails || 0, autoDisabled: n.autoDisabled === true,
       })),
+      deleted: this.state.deleted.map((d) => ({ fp: d.fp, name: d.name, type: d.type, deletedAt: d.deletedAt })),
+      nodeNotice: this.enabled ? this.state.nodeNotice : null,
       assignments: accounts.map((a) => {
         const nodeId = this.state.assignments[a.id]
         const node = nodeId ? byId.get(nodeId) : null

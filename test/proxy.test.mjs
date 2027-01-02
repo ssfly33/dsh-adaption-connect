@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
-import { buildSingBoxConfig, computeAssignments, displayOrder, extractFromZip, forwardRequest, parseSingBoxSubscription, repairPlaintextTls, testThroughProxy } from '../proxy.js'
+import { applyTestResult, buildSingBoxConfig, computeAssignments, displayOrder, extractFromZip, forwardRequest, mergeSubscriptionNodes, nodeFingerprint, parseSingBoxSubscription, repairPlaintextTls, testThroughProxy } from '../proxy.js'
 
 test('parseSingBoxSubscription keeps node outbounds in order and drops groups, rules and inbounds', () => {
   const json = {
@@ -134,6 +134,85 @@ test('extractFromZip finds the binary entry in a stored zip', () => {
   const zip = Buffer.concat([local, name, data, central, name, eocd])
   assert.equal(extractFromZip(zip, /(^|\/)sing-box(\.exe)?$/).toString(), 'MZ-binary')
   assert.equal(extractFromZip(zip, /nothing-here/), null)
+})
+
+test('nodeFingerprint is stable across ids/tags/order and differs on real changes', () => {
+  const mk = (id, tag) => ({
+    id,
+    name: 'HK 01',
+    type: 'vless',
+    config: { type: 'vless', tag, server: 'a.example', server_port: 443, uuid: 'u', detour: 'g', 'dialer-proxy': 'g' },
+  })
+  const a = nodeFingerprint(mk('n0', 'n0'))
+  // Same node at another position with a different generated id/tag keeps one fingerprint.
+  assert.equal(a, nodeFingerprint(mk('r9f31c', 'r9f31c')))
+  assert.notEqual(a, nodeFingerprint({ ...mk('n0', 'n0'), name: 'HK 02' }))
+  assert.notEqual(a, nodeFingerprint({
+    id: 'n0', name: 'HK 01', type: 'vless',
+    config: { type: 'vless', tag: 'n0', server: 'b.example', server_port: 443, uuid: 'u' },
+  }))
+})
+
+test('mergeSubscriptionNodes matches by fingerprint: keeps state, skips deleted and duplicates, remaps ids', () => {
+  const hk = { id: 'n0', name: 'HK 01', type: 'vless', config: { type: 'vless', tag: 'n0', server: 'a.example', server_port: 443, uuid: 'u' }, enabled: true, ok: true, latencyMs: 42, checkedAt: 111, fails: 0 }
+  const jp = { id: 'n1', name: 'JP 02', type: 'vmess', config: { type: 'vmess', tag: 'n1', server: 'b.example', server_port: 443, uuid: 'u' }, enabled: false, ok: true, latencyMs: 88, checkedAt: 222, fails: 1 }
+  const us = { id: 'n2', name: 'US 03', type: 'trojan', config: { type: 'trojan', tag: 'n2', server: 'c.example', server_port: 443, password: 'p' }, enabled: true, ok: false, latencyMs: null, checkedAt: 333, fails: 2, autoDisabled: true }
+  const fpHK = nodeFingerprint(hk)
+  const fpUS = nodeFingerprint(us)
+  // Same subscription after a refresh: order shifted, ids re-assigned, HK duplicated, US back again.
+  const parsed = [
+    { id: 'n0', name: 'JP 02', type: 'vmess', config: { type: 'vmess', tag: 'n0', server: 'b.example', server_port: 443, uuid: 'u' } },
+    { id: 'n1', name: 'HK 01', type: 'vless', config: { type: 'vless', tag: 'n1', server: 'a.example', server_port: 443, uuid: 'u' } },
+    // Same name+type+connection fields as the real HK 01 -> identical fingerprint -> dropped.
+    { id: 'n2', name: 'HK 01', type: 'vless', config: { type: 'vless', tag: 'n2', server: 'a.example', server_port: 443, uuid: 'u' } },
+    { id: 'n3', name: 'US 03', type: 'trojan', config: { type: 'trojan', tag: 'n3', server: 'c.example', server_port: 443, password: 'p' } },
+  ]
+  const { nodes, idMap } = mergeSubscriptionNodes([hk, jp, us], parsed, [fpUS], new Set([fpHK]))
+  // Deleted US is skipped even though it is back in the subscription; duplicate HK drops.
+  assert.deepEqual(nodes.map((n) => n.name), ['JP 02', 'HK 01'])
+  // JP moved from n1 to n0: id migrated, state preserved.
+  assert.equal(nodes[0].id, 'n0')
+  assert.equal(nodes[0].enabled, false)
+  assert.equal(nodes[0].ok, true)
+  assert.equal(nodes[0].latencyMs, 88)
+  assert.equal(nodes[0].fails, 1)
+  assert.deepEqual(idMap, { n1: 'n0', n0: 'n1' })
+  // HK keeps enabled but ok/latency are reset for a fresh test (TLS-repaired set).
+  assert.equal(nodes[1].id, 'n1')
+  assert.equal(nodes[1].enabled, true)
+  assert.equal(nodes[1].ok, null)
+  assert.equal(nodes[1].latencyMs, null)
+  assert.equal(nodes[1].fails, 0)
+  assert.equal(nodes[1].fingerprint, fpHK)
+})
+
+test('applyTestResult needs two consecutive failures to auto-disable and a success clears the count', () => {
+  const node = { id: 'n0', enabled: true, ok: null, fails: 0 }
+  // First failure: marked failed, still enabled.
+  assert.equal(applyTestResult(node, false, null, 1000), false)
+  assert.equal(node.fails, 1)
+  assert.equal(node.enabled, true)
+  assert.equal(node.ok, false)
+  assert.equal(node.checkedAt, 1000)
+  // Second failure: auto-disabled exactly once.
+  assert.equal(applyTestResult(node, false, null, 2000), true)
+  assert.equal(node.fails, 2)
+  assert.equal(node.enabled, false)
+  assert.equal(node.autoDisabled, true)
+  // Further failures do not flip anything again.
+  assert.equal(applyTestResult(node, false, null, 3000), false)
+  assert.equal(node.enabled, false)
+  // Success clears the failure counter but never re-enables.
+  assert.equal(applyTestResult(node, true, 55, 4000), false)
+  assert.equal(node.fails, 0)
+  assert.equal(node.ok, true)
+  assert.equal(node.latencyMs, 55)
+  assert.equal(node.enabled, false)
+  // A node that is off for other reasons is never counted as auto-disabled.
+  const off = { id: 'n1', enabled: false, ok: null, fails: 5 }
+  assert.equal(applyTestResult(off, false, null, 5000), false)
+  assert.equal(off.enabled, false)
+  assert.equal(off.fails, 6)
 })
 
 function listen(server) {

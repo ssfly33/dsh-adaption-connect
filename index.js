@@ -545,6 +545,7 @@ class AdaptionPool {
     this.sharedLimitUntil = 0
     this.sharedLimitSince = 0
     this.inflightRequests = 0
+    this.inflightByAccount = new Map()
     this.lastSlotStartAt = 0
 
     const raw = loadRuntimeFile(this.file) ?? (options.file ? null : loadRuntimeFile(legacyStateFile()))
@@ -1065,6 +1066,7 @@ class AdaptionPool {
   async updateAccount(id, patch) {
     const account = this.findAccount(id)
     const before = JSON.stringify(this.config)
+    const wasEnabled = account.enabled === true
     try {
       if (patch.name !== undefined) {
         const name = cleanName(patch.name)
@@ -1101,7 +1103,9 @@ class AdaptionPool {
       try { this.config = normalizeConfig(JSON.parse(before)) } catch { /* ignore */ }
       throw error
     }
-    return { id: account.id }
+    const enabledNow = account.enabled === true
+    const node = !wasEnabled && enabledNow ? await this.precheckNode(account.id) : null
+    return { id: account.id, ...(node ? { node } : {}) }
   }
 
   async removeAccount(id) {
@@ -1190,11 +1194,26 @@ class AdaptionPool {
     }
   }
 
+  /* ------------------------------------------------------------- inflight */
+
+  /** Live per-account request counter for the status display (usage state). */
+  noteInflight(accountId, delta) {
+    const next = (this.inflightByAccount.get(accountId) ?? 0) + delta
+    if (next > 0) this.inflightByAccount.set(accountId, next)
+    else this.inflightByAccount.delete(accountId)
+  }
+
   /* --------------------------------------------------------------- status */
 
   status() {
     const now = Date.now()
     const activeAccountId = this.orderedCandidates(now)[0]?.id ?? null
+    const proxyStatus = this.proxy ? this.proxy.status() : null
+    if (proxyStatus && Array.isArray(proxyStatus.assignments)) {
+      for (const entry of proxyStatus.assignments) {
+        if (entry && entry.accountId) entry.inflight = this.inflightByAccount.get(entry.accountId) ?? 0
+      }
+    }
     return {
       ok: true,
       provider: PROVIDER_ID,
@@ -1213,6 +1232,9 @@ class AdaptionPool {
       },
       sharedLimit: this.sharedLimitState(now),
       smooth: { inflight: this.inflightRequests },
+      inflightTotal: Array.from(this.inflightByAccount.values()).reduce((sum, count) => sum + count, 0),
+      inUseApis: this.inflightByAccount.size,
+      enabledApis: this.config.accounts.filter((a) => a.enabled && typeof a.apiKey === 'string' && a.apiKey !== '').length,
       efforts: EFFORTS.map((id) => ({ id, name: EFFORT_LABELS[id] })),
       accounts: this.config.accounts.map((a) => {
         const health = this.healthOf(a.id)
@@ -1225,6 +1247,7 @@ class AdaptionPool {
           name: a.name,
           keyHint: a.apiKey ? `${a.apiKey.slice(0, 8)}…${a.apiKey.slice(-4)}` : '',
           enabled: a.enabled,
+          inflight: this.inflightByAccount.get(a.id) ?? 0,
           creditTopUp,
           usage: { ...usage, estimatedCredits: round6(usage.estimatedCredits) },
           remainingCredits: remaining,
@@ -1254,7 +1277,7 @@ class AdaptionPool {
       lastRefreshAt: this.runtime.lastRefreshAt,
       lastRefreshError: this.runtime.lastRefreshError,
       probe: this.probeProgress(),
-      proxy: this.proxy ? this.proxy.status() : null,
+      proxy: proxyStatus,
       time: now,
     }
   }
@@ -1533,7 +1556,20 @@ class AdaptionPool {
   async addAndProbe(payload) {
     const account = await this.addAccount(payload)
     const check = await this.probe({ accountId: account.id })
-    return { accountId: account.id, check }
+    // When the proxy is on, prove a node works before the new account goes live.
+    const node = await this.precheckNode(account.id)
+    return { accountId: account.id, check, node }
+  }
+
+  /** Node precheck helper: never throws, returns null when the proxy module is absent. */
+  async precheckNode(accountId) {
+    if (!this.proxy?.precheckAccount) return null
+    try {
+      return await this.proxy.precheckAccount(accountId)
+    } catch (error) {
+      this.warn(`dsh-adaption-connect: node precheck failed: ${error?.message ?? error}`)
+      return null
+    }
   }
 
   /* ----------------------------------------------------------- descriptors */
@@ -1753,6 +1789,7 @@ class AdaptionAdapter extends LlmAdapter {
         if (this.pool.sharedLimitState().active) break
         const releaseSlot = await this.pool.acquireSlot(signal)
         if (!releaseSlot) { yield finishAborted(); return }
+        this.pool.noteInflight(account.id, 1)
         try {
           const attempt = makeAttemptAdapter(this.pool, account)
           const attemptUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
@@ -1825,6 +1862,7 @@ class AdaptionAdapter extends LlmAdapter {
           if (this.pool.sharedLimitState().active) break
           // Retryable failure before any content was streamed: try the next account.
         } finally {
+          this.pool.noteInflight(account.id, -1)
           releaseSlot()
         }
       }
@@ -1989,6 +2027,17 @@ function makeActionHandler(pool, importFromDshCredential) {
           break
         case 'proxy.disableAll':
           result = await pool.proxy.setAllEnabled(false)
+          break
+        case 'proxy.deleteNodes':
+          result = await pool.proxy.deleteNodes(Array.isArray(payload.nodeIds) ? payload.nodeIds : [])
+          break
+        case 'proxy.restoreNodes':
+          result = await pool.proxy.restoreNodes(Array.isArray(payload.fps) ? payload.fps : [])
+          break
+        case 'proxy.clearNotice':
+          pool.proxy.clearNodeNotice()
+          pool.proxy.persist()
+          result = { ok: true }
           break
         case 'proxy.installCore':
           result = await pool.proxy.installCore()

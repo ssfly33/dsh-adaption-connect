@@ -252,6 +252,22 @@ window.__ModuleLoader__.load({
         'proxy.selectionDone': '已更新 {n} 个节点',
         'proxy.applying': '应用中…',
         'proxy.noMatch': '没有匹配的节点。',
+        'accounts.inUse': '使用中',
+        'accounts.inUseSummary': '正在使用 {used} / {total} 个 API',
+        'proxy.nodeAutoDisabled': '已停用（失效）',
+        'proxy.deleteSelected': '删除所选',
+        'proxy.deleteSelectedConfirm': '确认删除所选？',
+        'proxy.deleteDone': '已删除 {n} 个节点（重新订阅不会拉回）',
+        'proxy.deletedTitle': '已删除节点',
+        'proxy.deletedHint': '删除按节点指纹持久生效：重新订阅时相同节点会被自动跳过；需要时可在此恢复（恢复后为停用状态，需手动启用）。',
+        'proxy.deletedEmpty': '没有已删除的节点',
+        'proxy.restore': '恢复',
+        'proxy.restoreAll': '全部恢复',
+        'proxy.restoreDone': '已恢复 {n} 个节点',
+        'proxy.testAllTitle': '测试所有节点（含未启用）',
+        'proxy.inUse': '使用中',
+        'proxy.assignmentsInUse': '正在使用 {n}',
+        'proxy.noticeDismiss': '知道了',
       },
       en: {
         'nav.panel': 'Adaption',
@@ -478,6 +494,22 @@ window.__ModuleLoader__.load({
         'proxy.selectionDone': 'Updated {n} node(s)',
         'proxy.applying': 'Applying…',
         'proxy.noMatch': 'No matching nodes.',
+        'accounts.inUse': 'In use',
+        'accounts.inUseSummary': 'In use: {used} / {total} APIs',
+        'proxy.nodeAutoDisabled': 'Auto-disabled (dead)',
+        'proxy.deleteSelected': 'Delete selected',
+        'proxy.deleteSelectedConfirm': 'Confirm delete selected?',
+        'proxy.deleteDone': 'Deleted {n} node(s) — re-subscribing will not bring them back',
+        'proxy.deletedTitle': 'Deleted nodes',
+        'proxy.deletedHint': 'Deletion persists by node fingerprint: identical nodes are skipped on re-subscribe. Restore them here if needed (restored nodes start disabled).',
+        'proxy.deletedEmpty': 'No deleted nodes',
+        'proxy.restore': 'Restore',
+        'proxy.restoreAll': 'Restore all',
+        'proxy.restoreDone': 'Restored {n} node(s)',
+        'proxy.testAllTitle': 'Test all nodes (including disabled ones)',
+        'proxy.inUse': 'In use',
+        'proxy.assignmentsInUse': 'In use: {n}',
+        'proxy.noticeDismiss': 'Dismiss',
       },
     }
 
@@ -629,6 +661,7 @@ window.__ModuleLoader__.load({
 .dsap-set-ctrl .dsap-select{max-width:240px}
 .dsap-num{width:96px}
 .dsap-card .t{color:var(--dsw-alias-label-tertiary,#adb2b8)}
+.dsap-chip--busy{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#22c55e) 55%,transparent);color:var(--dsw-alias-state-success-primary,#22c55e);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#22c55e) 10%,transparent)}
 `
 
     function ensureStyles() {
@@ -814,6 +847,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dsap-name' }, account.name),
                 h('span', { className: badgeClassOf(account) }, statusTextOf(account, t)),
                 current ? h('span', { className: 'dsap-current' }, t('accounts.current')) : null,
+                (account.inflight ?? 0) > 0 ? h('span', { className: 'dsap-current' }, t('accounts.inUse')) : null,
               ),
               h('div', { className: 'dsap-key' }, account.keyHint || '—'),
               h('div', { className: 'dsap-meta' },
@@ -884,6 +918,7 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = React.useState('')
       const [filter, setFilter] = React.useState('all')
       const [selected, setSelected] = React.useState({})
+      const [confirmDelete, setConfirmDelete] = React.useState(false)
       const [marquee, setMarquee] = React.useState(null)
       const listRef = React.useRef(null)
       const wrapRef = React.useRef(null)
@@ -906,6 +941,8 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (proxy && intervalText === '') setIntervalText(String(proxy.checkMinutes || 10))
       }, [proxy, intervalText])
+      const selectedKey = Object.keys(selected).join(',')
+      React.useEffect(() => { setConfirmDelete(false) }, [selectedKey])
 
       const run = React.useCallback(async (key, payload) => {
         setBusy(key); setError('')
@@ -930,11 +967,36 @@ window.__ModuleLoader__.load({
         return response
       }, [run, t])
 
+      const deleteSelection = async () => {
+        const ids = Object.keys(selected)
+        if (ids.length === 0) return
+        if (!confirmDelete) { setConfirmDelete(true); return }
+        setConfirmDelete(false)
+        const response = await run('sel-del', { action: 'proxy.deleteNodes', nodeIds: ids })
+        if (response && response.ok !== false) {
+          setSelected({}); anchorRef.current = null
+          setNotice(fillVars(t('proxy.deleteDone'), { n: (response.result && response.result.deleted) || 0 }))
+        }
+      }
+
+      const restoreOne = async (fp) => {
+        const response = await run('restore', { action: 'proxy.restoreNodes', fps: [fp] })
+        if (response && response.ok !== false) setNotice(fillVars(t('proxy.restoreDone'), { n: (response.result && response.result.restored) || 0 }))
+      }
+
+      const restoreAll = async () => {
+        if (deleted.length === 0) return
+        const response = await run('restore-all', { action: 'proxy.restoreNodes', fps: deleted.map((d) => d.fp) })
+        if (response && response.ok !== false) setNotice(fillVars(t('proxy.restoreDone'), { n: (response.result && response.result.restored) || 0 }))
+      }
+
       if (!proxy) return h('div', { className: 'dsap-card' }, h('div', { className: 'dsap-hint' }, t('loading')))
 
       const nodes = proxy.nodes || EMPTY
       const assignments = proxy.assignments || EMPTY
+      const deleted = proxy.deleted || EMPTY
       const core = proxy.core || {}
+      const usedNodeIds = new Set(assignments.filter((a) => !a.direct && (a.inflight ?? 0) > 0).map((a) => a.nodeId))
       const sub = proxy.subscription || {}
       const testing = proxy.testing || {}
       const installing = proxy.installing || {}
@@ -1071,6 +1133,12 @@ window.__ModuleLoader__.load({
           alert
             ? h('div', { className: 'dsap-alert' }, t('proxy.alert') + ' · ' + t('proxy.usableNodes') + ' ' + alert.usableNodes + ' < ' + t('proxy.activeApis') + ' ' + alert.activeApis + '（' + t('proxy.missing') + ' ' + alert.missing + '）')
             : proxy.enabled ? h('div', { className: 'dsap-ok' }, t('proxy.healthy')) : null,
+          proxy.nodeNotice
+            ? h('div', { className: 'dsap-notice dsap-notice--warn' },
+                h('span', null, proxy.nodeNotice.message || ''),
+                h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: () => run('notice', { action: 'proxy.clearNotice' }) }, t('proxy.noticeDismiss')),
+              )
+            : null,
           h('div', { className: 'dsap-row' },
             h('span', { className: 'dsap-meta' }, t('proxy.subscription') + '：' + (sub.set ? t('proxy.subscriptionSaved') + sub.host : t('proxy.subscriptionUnset'))),
           ),
@@ -1162,7 +1230,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsap-card-title' }, t('proxy.nodes') + ' · ' + counts.enabled + '/' + counts.all),
             h('div', { className: 'dsap-row' },
               testing.running ? h('span', { className: 'dsap-hint' }, t('proxy.testing') + ' ' + testing.done + '/' + testing.total + '…') : null,
-              h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || testing.running || !proxy.enabled || core.status !== 'running', onClick: () => run('test', { action: 'proxy.test' }) }, t('proxy.test')),
+              h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', title: t('proxy.testAllTitle'), disabled: Boolean(busy) || testing.running || !proxy.enabled || core.status !== 'running', onClick: () => run('test', { action: 'proxy.test' }) }, t('proxy.test')),
               h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || nodes.length === 0, onClick: () => run('enableAll', { action: 'proxy.enableAll' }) }, t('proxy.enableAll')),
               h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || nodes.length === 0, onClick: () => run('disableAll', { action: 'proxy.disableAll' }) }, t('proxy.disableAll')),
             ),
@@ -1187,6 +1255,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dsap-selcount' }, t('proxy.selected') + ' ' + selectedIds.length),
                 h('button', { className: 'dsap-btn dsap-btn--small dsap-btn--primary', type: 'button', disabled: Boolean(busy), onClick: () => applySelection(true) }, busy === 'sel-on' ? t('proxy.applying') : t('proxy.enableSelected')),
                 h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: () => applySelection(false) }, busy === 'sel-off' ? t('proxy.applying') : t('proxy.disableSelected')),
+                h('button', { className: 'dsap-btn dsap-btn--small ' + (confirmDelete ? 'dsap-btn--confirm' : 'dsap-btn--danger'), type: 'button', disabled: Boolean(busy) || testing.running, onClick: deleteSelection }, confirmDelete ? t('proxy.deleteSelectedConfirm') : t('proxy.deleteSelected')),
                 h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy) || visible.length === 0, onClick: () => selectMany(visible.map((n) => n.id)) }, t('proxy.selectAll')),
                 h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: () => { setSelected({}); anchorRef.current = null } }, t('proxy.clearSelection')),
               )
@@ -1206,8 +1275,10 @@ window.__ModuleLoader__.load({
                 }, visible.length === 0
                   ? h('div', { className: 'dsap-empty' }, t('proxy.noMatch'))
                   : visible.map((node) => {
-                      const stateText = node.enabled ? (node.ok === true ? t('proxy.nodeUsable') : node.ok === false ? t('proxy.nodeInvalid') : t('proxy.nodeUntested')) : '—'
-                      const tone = node.enabled && node.ok === true ? 'ok' : node.enabled && node.ok === false ? 'err' : 'warn'
+                      const stateText = node.enabled
+                        ? (node.ok === true ? t('proxy.nodeUsable') : node.ok === false ? t('proxy.nodeInvalid') : t('proxy.nodeUntested'))
+                        : (node.autoDisabled ? t('proxy.nodeAutoDisabled') : '—')
+                      const tone = node.enabled && node.ok === true ? 'ok' : ((node.enabled && node.ok === false) || (!node.enabled && node.autoDisabled)) ? 'err' : 'warn'
                       return h('div', {
                         key: node.id,
                         'data-node-id': node.id,
@@ -1225,6 +1296,7 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'dsap-type' }, node.type),
                         h('span', { className: 'dsap-latency' }, node.enabled && node.ok === true && typeof node.latencyMs === 'number' ? node.latencyMs + ' ms' : '—'),
                         h('span', { className: 'dsap-badge dsap-badge--' + tone }, stateText),
+                        usedNodeIds.has(node.id) ? h('span', { className: 'dsap-badge dsap-badge--ok' }, t('proxy.inUse')) : null,
                       )
                     })),
                 marquee ? h('div', { className: 'dsap-marquee', style: { left: marquee.left + 'px', top: marquee.top + 'px', width: marquee.width + 'px', height: marquee.height + 'px' } }) : null,
@@ -1232,10 +1304,30 @@ window.__ModuleLoader__.load({
         ),
 
         h('section', { className: 'dsap-card' },
-          h('div', { className: 'dsap-card-title' }, t('proxy.assignments')),
+          h('div', { className: 'dsap-card-title' }, t('proxy.assignments') + (assignments.some((a) => (a.inflight ?? 0) > 0) ? ' · ' + fillVars(t('proxy.assignmentsInUse'), { n: assignments.filter((a) => (a.inflight ?? 0) > 0).length }) : '')),
           assignments.length === 0
             ? h('div', { className: 'dsap-empty' }, t('proxy.noAssignments'))
-            : h('div', { className: 'dsap-chips' }, assignments.map((a) => h('span', { key: a.accountId, className: 'dsap-chip' }, a.accountName + ' → ' + (a.direct ? t('proxy.direct') : a.nodeName + (typeof a.latencyMs === 'number' ? ' · ' + a.latencyMs + ' ms' : ''))))),
+            : h('div', { className: 'dsap-chips' }, assignments.map((a) => {
+                const busyNow = (a.inflight ?? 0) > 0
+                return h('span', {
+                  key: a.accountId,
+                  className: 'dsap-chip' + (busyNow ? ' dsap-chip--busy' : ''),
+                }, a.accountName + ' → ' + (a.direct ? t('proxy.direct') : a.nodeName + (typeof a.latencyMs === 'number' ? ' · ' + a.latencyMs + ' ms' : '')) + (busyNow ? ' · ' + t('proxy.inUse') : ''))
+              })),
+        ),
+
+        h('section', { className: 'dsap-card' },
+          h('div', { className: 'dsap-card-head' },
+            h('div', { className: 'dsap-card-title' }, t('proxy.deletedTitle') + (deleted.length > 0 ? ' · ' + deleted.length : '')),
+            deleted.length > 0 ? h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: restoreAll }, t('proxy.restoreAll')) : null,
+          ),
+          h('div', { className: 'dsap-hint' }, t('proxy.deletedHint')),
+          deleted.length === 0
+            ? h('div', { className: 'dsap-empty' }, t('proxy.deletedEmpty'))
+            : h('div', { className: 'dsap-chips' }, deleted.map((d) => h('span', { key: d.fp, className: 'dsap-chip' },
+                (d.name || d.fp) + (d.type ? ' · ' + d.type : '') + (d.deletedAt ? ' · ' + formatTime(d.deletedAt) : '') + ' ',
+                h('button', { className: 'dsap-btn dsap-btn--small', type: 'button', disabled: Boolean(busy), onClick: () => restoreOne(d.fp) }, t('proxy.restore')),
+              ))),
         ),
       )
     }
