@@ -140,7 +140,6 @@ window.__ModuleLoader__.load({
         'settings.minIntervalHint': '仅在开启平滑请求时生效：相邻两次上游请求启动的最小间隔，范围 0–5000。',
         'settings.invalidConcurrency': '最大并发数必须是不小于 1 的整数',
         'settings.invalidInterval': '请求间隔必须是不小于 0 的数字（毫秒）',
-        'sharedLimit.banner': '检测到多个账号在短时间内同时被限流（疑似 IP / 共享限流）：已暂停轮换尝试，约 {s} 秒后自动恢复。',
         'models.title': '模型列表',
         'models.refresh': '刷新模型列表',
         'models.refreshing': '刷新中…',
@@ -382,7 +381,6 @@ window.__ModuleLoader__.load({
         'settings.minIntervalHint': 'Only used while smooth requests is on: minimum gap between consecutive upstream request starts; range 0–5000.',
         'settings.invalidConcurrency': 'Max concurrent must be an integer of at least 1',
         'settings.invalidInterval': 'Request interval must be a number of milliseconds, at least 0',
-        'sharedLimit.banner': 'Several accounts were rate limited at once (likely IP / shared limit): rotation paused, auto-recovering in about {s}s.',
         'models.title': 'Model list',
         'models.refresh': 'Refresh models',
         'models.refreshing': 'Refreshing…',
@@ -1987,10 +1985,6 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dsap-notice' }, t('banner.usage'), h('br'), t('banner.storage')),
       )
 
-      const sharedLimit = status && status.sharedLimit
-      const sharedSeconds = sharedLimit && sharedLimit.active && sharedLimit.until
-        ? Math.max(1, Math.ceil((sharedLimit.until - Date.now()) / 1000))
-        : 0
       const content = tab === 'models' ? modelsPanel
         : tab === 'settings' ? settingsPanel
         : tab === 'proxy' ? h(ProxyPanel, { status, t })
@@ -2019,7 +2013,6 @@ window.__ModuleLoader__.load({
         ),
         error ? h('div', { className: 'dsap-error' }, error) : null,
         notice ? h('div', { className: 'dsap-ok' }, notice) : null,
-        sharedSeconds > 0 ? h('div', { className: 'dsap-notice dsap-notice--warn' }, fillVars(t('sharedLimit.banner'), { s: sharedSeconds })) : null,
         content,
       )
     }

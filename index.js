@@ -127,13 +127,6 @@ const POOL_RETRYABLE_CODES = ['AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'RATE_LIMIT', 'S
 // of backing off for the full per-account cooldown — or giving up because the
 // per-account wait exceeds the runtime's maxDelayMs.
 const SURFACE_RETRY_AFTER_CAP_MS = 1500
-// Shared (IP-level) rate-limit guard: several distinct keys hitting 429 inside
-// one short window means rotating keys will not help — pause the pool instead
-// of hammering every account. The breaker clears on expiry or on any success.
-const SHARED_LIMIT_WINDOW_MS = 20000
-const SHARED_LIMIT_BASE_MS = 45000
-const SHARED_LIMIT_MIN_MS = 15000
-const SHARED_LIMIT_MAX_MS = 120000
 // Session affinity: how long a conversation→account binding is kept. Load
 // balancing is built in: new sessions and subagents are placed on the
 // least-recently-used ready account (never-used keys first).
@@ -541,9 +534,6 @@ class AdaptionPool {
     this.proxy = null
     this.getSessions = typeof options.getSessions === 'function' ? options.getSessions : null
     this.probeRun = null
-    this.rateEvents = []
-    this.sharedLimitUntil = 0
-    this.sharedLimitSince = 0
     this.inflightRequests = 0
     this.inflightByAccount = new Map()
     this.lastSlotStartAt = 0
@@ -740,63 +730,6 @@ class AdaptionPool {
     return earliest
   }
 
-  /* --------------------------------------------------- shared limit guard */
-
-  /** Pool-level view of the shared rate-limit breaker (may be inactive). */
-  sharedLimitState(now = Date.now()) {
-    const until = this.sharedLimitUntil
-    const active = until > now
-    if (!active && until !== 0) this.sharedLimitUntil = 0
-    const cutoff = now - SHARED_LIMIT_WINDOW_MS
-    const recent = new Set()
-    for (const event of this.rateEvents) if (event && event.ts >= cutoff) recent.add(event.accountId)
-    return {
-      active,
-      until: active ? until : 0,
-      remainingMs: active ? until - now : 0,
-      since: active ? this.sharedLimitSince : 0,
-      recentRateLimited: recent.size,
-      threshold: this.sharedLimitThreshold(),
-    }
-  }
-
-  sharedLimitThreshold() {
-    const enabled = this.config.accounts.filter((a) => a.enabled && typeof a.apiKey === 'string' && a.apiKey !== '').length
-    // One key cannot prove a shared limit; two keys need both; larger pools need 3.
-    return enabled >= 2 ? Math.min(3, enabled) : 0
-  }
-
-  /**
-   * Record one account's 429 and trip the shared breaker when enough distinct
-   * keys are rate limited inside the window. Returns the updated state.
-   */
-  noteRateLimited(accountId, retryAfterMs, now = Date.now()) {
-    const cutoff = now - SHARED_LIMIT_WINDOW_MS
-    this.rateEvents = this.rateEvents.filter((event) => event && event.ts >= cutoff)
-    if (!this.rateEvents.some((event) => event.accountId === accountId)) {
-      this.rateEvents.push({ ts: now, accountId, retryAfterMs: num(retryAfterMs) })
-    }
-    const threshold = this.sharedLimitThreshold()
-    const distinct = new Set(this.rateEvents.map((event) => event.accountId))
-    if (threshold > 0 && distinct.size >= threshold && this.sharedLimitUntil <= now) {
-      const hints = this.rateEvents.map((event) => num(event.retryAfterMs)).filter((v) => v > 0)
-      const hint = hints.length > 0 ? Math.max(...hints) : 0
-      const base = hint > 0 ? Math.max(SHARED_LIMIT_MIN_MS, hint) : SHARED_LIMIT_BASE_MS
-      const cooldown = Math.min(SHARED_LIMIT_MAX_MS, base) + Math.floor(Math.random() * 3000)
-      this.sharedLimitSince = now
-      this.sharedLimitUntil = now + cooldown
-      this.rateEvents = []
-      this.warn(`dsh-adaption-connect: ${distinct.size} keys hit 429 within ${Math.round(SHARED_LIMIT_WINDOW_MS / 1000)}s — pausing the pool for ${Math.round(cooldown / 1000)}s (shared/IP rate limit)`)
-    }
-    return this.sharedLimitState(now)
-  }
-
-  clearSharedLimit() {
-    this.sharedLimitUntil = 0
-    this.sharedLimitSince = 0
-    this.rateEvents = []
-  }
-
   /**
    * Optional request smoothing (off by default). Acquires one of
    * maxConcurrent streaming slots and spaces request starts by
@@ -928,9 +861,6 @@ class AdaptionPool {
     health.lastError = ''
     health.lastSuccessAt = now
     health.lastUsedAt = now
-    // A successful call is proof that at least one channel works: clear any
-    // shared-limit breaker and its evidence window.
-    this.clearSharedLimit()
     if (sessionKey) this.runtime.sessionAffinity[sessionKey] = { accountId, updatedAt: now }
     this.usageOf(accountId).requests += 1
     this.addUsage(accountId, usage, modelId)
@@ -959,7 +889,6 @@ class AdaptionPool {
       health.state = 'rate'
       const rateWait = verdict.retryAfterMs && verdict.retryAfterMs > 0 ? Math.max(verdict.retryAfterMs, 5000) : 60000
       health.cooldownUntil = now + rateWait
-      this.noteRateLimited(accountId, verdict.retryAfterMs, now)
     } else if (verdict.kind === 'transient') {
       health.state = 'transient'
       health.cooldownUntil = now + Math.max(verdict.retryAfterMs ?? 0, 15000)
@@ -1230,7 +1159,6 @@ class AdaptionPool {
         maxConcurrent: this.config.maxConcurrent,
         minIntervalMs: this.config.minIntervalMs,
       },
-      sharedLimit: this.sharedLimitState(now),
       smooth: { inflight: this.inflightRequests },
       inflightTotal: Array.from(this.inflightByAccount.values()).reduce((sum, count) => sum + count, 0),
       inUseApis: this.inflightByAccount.size,
@@ -1750,14 +1678,6 @@ class AdaptionAdapter extends LlmAdapter {
     let lastFailure
 
     while (true) {
-      const shared = this.pool.sharedLimitState()
-      if (shared.active) {
-        yield finishError(surfaceWaitFailure({
-          code: 'RATE_LIMIT',
-          message: `Adaption：多个账号在短时间内同时被限流，疑似共享/IP 限流，已暂停轮换，约 ${Math.max(1, Math.ceil(shared.remainingMs / 1000))} 秒后自动恢复。`,
-        }, shared.remainingMs))
-        return
-      }
       const candidates = this.pool.orderedCandidates(undefined, preferredId)
       if (candidates.length === 0) {
         const anyUsable = this.pool.config.accounts.some((a) => this.pool.accountUsable(a, Date.now()))
@@ -1786,7 +1706,6 @@ class AdaptionAdapter extends LlmAdapter {
       }
 
       for (const account of candidates) {
-        if (this.pool.sharedLimitState().active) break
         const releaseSlot = await this.pool.acquireSlot(signal)
         if (!releaseSlot) { yield finishAborted(); return }
         this.pool.noteInflight(account.id, 1)
@@ -1857,19 +1776,12 @@ class AdaptionAdapter extends LlmAdapter {
             yield finishError(surfaceFailure(localizeFailure(failure)))
             return
           }
-          // A 429 burst across keys trips the shared breaker: stop walking
-          // accounts and let the outer loop surface the shared-limit error.
-          if (this.pool.sharedLimitState().active) break
           // Retryable failure before any content was streamed: try the next account.
         } finally {
           this.pool.noteInflight(account.id, -1)
           releaseSlot()
         }
       }
-
-      // Breaker tripped during the account walk: surface the shared-limit
-      // message right away instead of waiting for a single key to thaw.
-      if (this.pool.sharedLimitState().active) continue
 
       // Every candidate failed retryably. If the failure looks short-lived and
       // the earliest account is back soon, wait (bounded) and retry once.

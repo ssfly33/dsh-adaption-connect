@@ -26,11 +26,6 @@ is rejected, or the upstream is down.
 - **Runtime retry cooperation** — when DSH's retry layer is active, the adapter advertises a scaled retry budget
   (8–24 re-entries, 300 ms → 5 s backoff) and clamps upstream `Retry-After` hints, so short blips retry quickly while
   long cooldowns surface to the model immediately instead of burning retries.
-- **Shared / IP rate-limit breaker** — when several distinct keys hit `429` inside a 20 s window (2 keys in a 2-key
-  pool, otherwise 3), the pool pauses instead of trying every remaining key, and the request fails fast with a Chinese
-  message carrying the recovery countdown (45 s + up to 3 s jitter, or the largest `Retry-After` hint clamped to
-  15–120 s). Any successful request or expiry clears the breaker. This does not change the egress IP; it stops
-  hammering the same shared limit.
 - **Optional request smoothing** — off by default: `smoothRequests` caps concurrent streaming requests
   (`maxConcurrent`, default 2) and spaces request starts (`minIntervalMs`, default 300 ms) to avoid burst-triggered
   limits. Configure it in **Settings → Adaption → 设置**.
@@ -127,17 +122,12 @@ Account placement: a new conversation or subagent is bound to the least-recently
 their own binding instead of their parent's. Bindings are kept per conversation + model for 24 h: switching to another
 model picks another LRU-assigned account. In `fill-first` mode the bound account is reused until it fails or cools;
 in `round-robin` mode the first request of a new binding uses its LRU account, and every success then advances to the
-next ready account. A `429` cools the hit account (`max(Retry-After, 60 s)`), so the next request in the same
-conversation uses the next ready account. Keys and model switches do not change the egress IP; if Adaption limits by
-IP or a shared quota, rotating keys or models cannot bypass it.
-
-Shared-limit protection: when 2 distinct keys (in a 2-key pool) or 3 distinct keys (larger pools) each get a `429`
-within 20 s, the pool-level breaker engages. While it is active, new requests are not routed to accounts at all: they
-immediately fail with `疑似共享/IP 限流，已暂停轮换，约 N 秒后自动恢复` and a `providerRetryAfterMs` long enough for the
-runtime to stop retrying. The pause is 45 s plus up to 3 s jitter, raised to the largest `Retry-After` hint and clamped
-to 15–120 s. Any successful call clears the breaker immediately; otherwise it expires on its own. The UI shows the
-countdown at the top of the settings page. This is a brake, not extra quota — adding keys or changing models still
-does not change the exit IP.
+next ready account. A `429` cools the hit account (`max(Retry-After, 60 s)`); the next attempt uses the next ready
+account. There is no pool-wide rate-limit breaker: with the optional sing-box proxy node pool, each account usually
+uses its own egress node (and exit IP), so several accounts getting `429` within a short window is not evidence of one
+shared IP limit and must not pause the whole pool. Rate limits are handled per account; if every account is cooling,
+the pool waits for the earliest one to recover (bounded) and retries. Without the proxy pool, keys and model switches
+share one egress IP — if Adaption limits that IP, only waiting or changing the egress network helps.
 
 ## Models
 
@@ -307,8 +297,7 @@ dsh plugin --profile desktop add github:ssfly33/dsh-adaption-connect
 ### 限流与账号切换
 
 - 命中 429 的账号会冷却 `max(Retry-After, 60 秒)`，同一会话的下一次请求自动换到下一个可用账号；会话内换模型时，新模型按内置 LRU 重新选号（旧模型的绑定仍保留）。
-- 共享限流熔断：20 秒内若有 2 个不同 Key（2 个账号的池）或 3 个不同 Key（更大的池）各自收到 429，插件判定为疑似共享/IP 限流并暂停整个池子的轮换：新请求不再逐个试 Key，而是立即返回「疑似共享/IP 限流，已暂停轮换，约 N 秒后自动恢复」。停顿时长为 45 秒（外加最多 3 秒抖动；若上游给了更长的 Retry-After 则以它为准，范围 15–120 秒）；任一请求成功或时间到期即自动解除。限流状态与倒计时会显示在设置页顶部。这只是刹车（避免无谓地撞限流），不会增加额度。
-- Key 和模型的切换都不改变出口 IP。若 Adaption 按 IP 或跨 Key 的共享额度限流（例如多个不同 Key 在几分钟内先后 429），等冷却或更换出口网络才有效，单纯加 Key / 换模型无法绕过。
+- 不再有池级（共享/IP）限流熔断：启用可选 sing-box 代理节点池后，每个账号通常走各自分配的出口节点（不同出口 IP），短时间内多个账号各自 429 并不代表同一个 IP 被限，不能因此暂停整个池子。限流按账号分别处理；所有账号都在冷却时，会等最早解冻的那个再重试（有上限）。未启用代理池时各 Key 共享本机出口 IP；若 Adaption 按该 IP 限流，只能等冷却或更换出口网络。
 
 ### 错误提示
 
