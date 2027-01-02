@@ -77,12 +77,43 @@ const BUILTIN_BY_ID = new Map(BUILTIN_MODELS.map((m) => [m.id, m]))
 const ZERO_PRICE = { input: 0, cachedInput: 0, output: 0 }
 /** Highest context any hosted Adaption model allows; used when a catalog entry carries no limit. */
 const FALLBACK_CONTEXT_WINDOW = 1048576
+// Context cap setting (K tokens). The default is the largest allowed, so every
+// model uses its own maximum context window unless the user lowers the cap.
+const MAX_CONTEXT_WINDOW_K = 4096
+const DEFAULT_CONTEXT_WINDOW_K = MAX_CONTEXT_WINDOW_K
 // Adaption's /responses endpoint answers 429 "Inference rate limit reached" when
 // max_output_tokens is very large (262144 and up). Keep output budgets under that.
 const MAX_OUTPUT_TOKENS = 131072
 function maxOutputTokensFor(entry, meta, contextWindow) {
   const wanted = num(entry?.maxTokens) || meta?.contextWindow || contextWindow
   return Math.max(1, Math.min(MAX_OUTPUT_TOKENS, wanted, contextWindow))
+}
+/** Effective context window of a catalog entry under the configured cap (K tokens). */
+function contextWindowFor(entry, meta, capK) {
+  const modelMax = num(entry?.contextWindow) || meta?.contextWindow || FALLBACK_CONTEXT_WINDOW
+  return Math.min(modelMax, Math.max(1, num(capK) || DEFAULT_CONTEXT_WINDOW_K) * 1024)
+}
+const M_UNIT = 1024 * 1024
+/** Context length in millions of tokens, e.g. 1M, 0.75M, 0.25M. */
+function formatContextM(tokens) {
+  const value = Math.round((tokens / M_UNIT) * 100) / 100
+  return `${String(value)}M`
+}
+/** Input credit price per 1M tokens formatted for the multiplier suffix (x0.30). */
+function formatMultiplier(price) {
+  const n = Number(price)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  return `x${n >= 0.1 ? n.toFixed(2) : String(Number(n.toFixed(3)))}`
+}
+// DSH's model picker shows the catalog entry name as-is; append the effective
+// context window and the input credit rate (credits/1M tokens), mirroring the
+// "· x0.11" suffix WorkBuddy uses for its creditMultiplier.
+function modelDisplayName(baseName, contextWindow, meta) {
+  const parts = [String(baseName || '').trim()]
+  if (contextWindow > 0) parts.push(formatContextM(contextWindow))
+  const multiplier = formatMultiplier(meta?.price?.input)
+  if (multiplier) parts.push(multiplier)
+  return parts.filter(Boolean).join(' · ')
 }
 // Default credit top-up assumed for a newly added key (Adaption's typical signup grant).
 const DEFAULT_CREDIT_TOP_UP = 1250
@@ -149,7 +180,7 @@ export const Config = z.object({
   strategy: asVolatile(z.union([z.const('fill-first'), z.const('round-robin'), z.const('least-used')]).default('fill-first').description('Account selection: fill-first uses the first account until it is exhausted or fails; round-robin advances after each successful request; least-used picks the account with the fewest requests in the last 60s (ties: lower estimated credits, then pool order).')),
   defaultEffort: asVolatile(z.union([z.const('auto'), ...EFFORTS.map((id) => z.const(id))]).default('auto').description('Default reasoning depth for Adaption models; auto omits it and lets Adaption decide.')),
   quotaCooldownMinutes: asVolatile(z.number().min(1).max(1440).default(30).description('Minutes an account is skipped after its credits are exhausted (402/quota error).')),
-  contextWindowK: asVolatile(z.number().min(1).max(4096).default(512).description('Context size reported for Adaption models, in K tokens (default 512). Capped per model at the maximum the model accepts.')),
+  contextWindowK: asVolatile(z.number().min(1).max(MAX_CONTEXT_WINDOW_K).default(DEFAULT_CONTEXT_WINDOW_K).description('Context size reported for Adaption models, in K tokens (default 4096, the largest allowed: every model uses its own maximum). Capped per model at the maximum the model accepts.')),
   models: asVolatile(z.array(catalogModelSchema).default([]).description('Model catalog last fetched from Adaption /models?type=hosted. Empty means the built-in list.')),
 })
 
@@ -282,7 +313,7 @@ function normalizeConfig(raw) {
     strategy: source.strategy === 'round-robin' || source.strategy === 'least-used' ? source.strategy : 'fill-first',
     defaultEffort: source.defaultEffort !== 'auto' && EFFORT_SET.has(source.defaultEffort) ? source.defaultEffort : 'auto',
     quotaCooldownMinutes: Number.isFinite(minutes) && minutes > 0 ? Math.min(minutes, 1440) : 30,
-    contextWindowK: Number.isFinite(contextWindowK) && contextWindowK > 0 ? Math.min(contextWindowK, 4096) : 512,
+    contextWindowK: Number.isFinite(contextWindowK) && contextWindowK > 0 ? Math.min(contextWindowK, MAX_CONTEXT_WINDOW_K) : DEFAULT_CONTEXT_WINDOW_K,
     models,
   }
 }
@@ -310,11 +341,38 @@ function costCredits(modelId, usage) {
   return (input * price.input + (cacheRead + cacheWrite) * price.cachedInput + output * price.output) / 1e6
 }
 
+/**
+ * Concise Chinese summary for an error shown to the user (chat error line,
+ * account card "最近错误", probe result). Upstream wording is English and often
+ * verbose, so classify it by failure code / HTTP status / message keywords.
+ * Messages that are already Chinese pass through unchanged.
+ */
+function friendlyErrorText(status, message, code = '') {
+  const raw = typeof message === 'string' ? message : ''
+  if (/[\u3400-\u9fff]/u.test(raw)) return raw
+  const lower = raw.toLowerCase()
+  const st = Number(status) || Number(/^(\d{3})\b/.exec(raw)?.[1] ?? 0) || 0
+  if (code === 'AUTH' || st === 401 || st === 403 || /invalid[^.]{0,16}api.?key|unauthori[sz]ed|authentication failed|forbidden|incorrect api key/.test(lower)) return 'API Key 无效或已失效'
+  if (code === 'QUOTA' || code === 'ACCOUNT_QUOTA' || st === 402 || /quota|insufficient[ _-]?funds?|out of credits|credit balance/.test(lower)) return '额度用尽，请充值或更换账号'
+  if (code === 'RATE_LIMIT' || st === 429 || /rate.?limit|too many requests|throttl/.test(lower)) return '触发限流，请稍后重试'
+  if (code === 'CONTEXT_WINDOW_EXCEEDED' || st === 413 || /context[ _-]?(window|length)|maximum context|too many tokens/.test(lower)) return '请求超出模型上下文上限'
+  if (code === 'UNSUPPORTED_REASONING_EFFORT' || /reasoning_effort|reasoning effort/.test(lower)) return '当前模型不支持该思考深度'
+  if (code === 'UNKNOWN_MODEL' || st === 404) return '模型或接口不存在'
+  if (code === 'TIMEOUT' || st === 408 || /timed?\s*out|timeout|aborted/.test(lower)) return '请求超时，请稍后重试'
+  if (code === 'STREAM_CLOSED' || code === 'EMPTY_RESPONSE' || /stream.?closed|empty response|unexpected end|connection reset|econnreset|socket hang up|epipe/.test(lower)) return '连接中断，请稍后重试'
+  if (code === 'TRANSPORT' || /fetch failed|econnrefused|enotfound|getaddrinfo|network|dns/.test(lower)) return '无法连接 Adaption 服务，请检查网络后重试'
+  if (code === 'SERVER' || code === 'PI_AI_ERROR' || st >= 500) return '上游服务暂时不可用，请稍后重试'
+  if (code === 'INVALID_REQUEST' || code === 'UNSUPPORTED_OPTION' || code === 'INVALID_TOOL_ARGUMENTS' || st === 400 || st === 422) return '请求参数无效'
+  if (/non-json|unexpected token|invalid json/.test(lower)) return '上游返回了无法解析的响应'
+  return '请求失败，请稍后重试'
+}
+
 function describeError(error) {
-  if (!error) return 'unknown error'
-  if (error.name === 'TimeoutError' || error.name === 'AbortError') return 'Request timed out'
+  if (!error) return '请求失败，请稍后重试'
+  const code = error.name === 'TimeoutError' || error.name === 'AbortError' ? 'TIMEOUT' : ''
   const cause = error.cause && typeof error.cause.message === 'string' ? error.cause.message : ''
-  return clampText(cause || (typeof error.message === 'string' ? error.message : String(error)), 300)
+  const raw = cause || (typeof error.message === 'string' ? error.message : String(error))
+  return clampText(friendlyErrorText(0, raw, code), 300)
 }
 
 function describeApiError(status, text) {
@@ -328,8 +386,8 @@ function describeApiError(status, text) {
   } catch {
     message = typeof text === 'string' ? text : ''
   }
-  message = clampText(String(message || text || '').replace(/\s+/g, ' ').trim(), 300)
-  return `HTTP ${status}${message ? `: ${message}` : ''}`
+  const raw = String(message || text || '').replace(/\s+/g, ' ').trim()
+  return clampText(friendlyErrorText(status, raw), 300)
 }
 
 async function safeText(response) {
@@ -395,8 +453,17 @@ function surfaceFailure(failure) {
  * up instead of re-entering the same wall up to maxRetries times.
  */
 function surfaceWaitFailure(failure, waitMs = 0) {
-  const base = failure ?? { code: 'RATE_LIMIT', message: 'Adaption: no usable account is ready right now.' }
+  const base = failure ?? { code: 'RATE_LIMIT', message: '当前没有可用账号，请稍后重试' }
   return { ...base, providerRetryAfterMs: Math.max(num(base.providerRetryAfterMs), 60000, Math.round(waitMs)) }
+}
+
+/** Copy a failure with a concise Chinese message for the user; code/status/retry hint are preserved. */
+function localizeFailure(failure) {
+  const base = failure && typeof failure === 'object' ? failure : { code: 'SERVER', message: String(failure || '') }
+  return {
+    ...base,
+    message: friendlyErrorText(base.status, typeof base.message === 'string' ? base.message : '', typeof base.code === 'string' ? base.code : ''),
+  }
 }
 
 function finishError(failure) {
@@ -404,7 +471,7 @@ function finishError(failure) {
 }
 
 function finishAborted() {
-  return { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'Adaption request was aborted' } } }
+  return { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: '请求已取消' } } }
 }
 
 function sleepAbortable(ms, signal) {
@@ -557,7 +624,7 @@ class AdaptionPool {
 
   findAccount(id) {
     const account = this.config.accounts.find((a) => a.id === id)
-    if (!account) throw new Error('Account not found')
+    if (!account) throw new Error('账号不存在')
     return account
   }
 
@@ -735,7 +802,7 @@ class AdaptionPool {
     const verdict = classifyFailure(failure)
     const now = Date.now()
     const health = this.healthOf(accountId)
-    health.lastError = clampText(verdict.message, 400)
+    health.lastError = clampText(friendlyErrorText(verdict.status, verdict.message, typeof failure?.code === 'string' ? failure.code : ''), 400)
     health.lastFailureAt = now
     const quotaMs = this.config.quotaCooldownMinutes * 60000
     if (verdict.kind === 'auth') {
@@ -780,13 +847,13 @@ class AdaptionPool {
 
   async addAccount(payload) {
     const apiKey = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : ''
-    if (apiKey === '') throw new Error('API key is required')
-    if (/\s/.test(apiKey)) throw new Error('API key must not contain whitespace')
-    if (this.config.accounts.some((a) => a.apiKey === apiKey)) throw new Error('This API key is already in the pool')
+    if (apiKey === '') throw new Error('请填写 API Key')
+    if (/\s/.test(apiKey)) throw new Error('API Key 不能包含空格')
+    if (this.config.accounts.some((a) => a.apiKey === apiKey)) throw new Error('该 API Key 已在账号池中')
     let creditTopUp = DEFAULT_CREDIT_TOP_UP
     if (payload.creditTopUp !== undefined && payload.creditTopUp !== null && payload.creditTopUp !== '') {
       const value = Number(payload.creditTopUp)
-      if (!Number.isFinite(value) || value < 0) throw new Error('Top-up credits must be a non-negative number')
+      if (!Number.isFinite(value) || value < 0) throw new Error('充值额度必须是非负数')
       creditTopUp = value
     }
     const account = normalizeConfigAccount({
@@ -861,15 +928,15 @@ class AdaptionPool {
           account.creditTopUp = 0
         } else {
           const value = Number(patch.creditTopUp)
-          if (!Number.isFinite(value) || value < 0) throw new Error('Top-up credits must be a non-negative number')
+          if (!Number.isFinite(value) || value < 0) throw new Error('充值额度必须是非负数')
           account.creditTopUp = value
         }
       }
       let keyChanged = false
       if (typeof patch.apiKey === 'string' && patch.apiKey.trim() !== '') {
         const apiKey = patch.apiKey.trim()
-        if (/\s/.test(apiKey)) throw new Error('API key must not contain whitespace')
-        if (this.config.accounts.some((a) => a.id !== id && a.apiKey === apiKey)) throw new Error('This API key is already in the pool')
+        if (/\s/.test(apiKey)) throw new Error('API Key 不能包含空格')
+        if (this.config.accounts.some((a) => a.id !== id && a.apiKey === apiKey)) throw new Error('该 API Key 已在账号池中')
         account.apiKey = apiKey
         keyChanged = true
       }
@@ -891,7 +958,7 @@ class AdaptionPool {
 
   async removeAccount(id) {
     const index = this.config.accounts.findIndex((a) => a.id === id)
-    if (index < 0) throw new Error('Account not found')
+    if (index < 0) throw new Error('账号不存在')
     await this.applyConfigChange((config) => {
       config.accounts.splice(index, 1)
     })
@@ -907,11 +974,11 @@ class AdaptionPool {
   }
 
   async reorderAccounts(ids) {
-    if (!Array.isArray(ids)) throw new Error('ids must be an array')
+    if (!Array.isArray(ids)) throw new Error('账号顺序列表无效')
     const current = this.config.accounts.map((a) => a.id)
     const wanted = ids.map((id) => String(id))
     if (wanted.length !== current.length || new Set(wanted).size !== current.length || wanted.some((id) => !current.includes(id))) {
-      throw new Error('ids must list every account id exactly once')
+      throw new Error('账号顺序列表不完整，请刷新后重试')
     }
     const byId = new Map(this.config.accounts.map((a) => [a.id, a]))
     await this.applyConfigChange((config) => {
@@ -923,22 +990,22 @@ class AdaptionPool {
   async updateSettings(patch) {
     const next = { ...this.config }
     if (patch.strategy !== undefined) {
-      if (patch.strategy !== 'round-robin' && patch.strategy !== 'fill-first' && patch.strategy !== 'least-used') throw new Error('Unknown strategy')
+      if (patch.strategy !== 'round-robin' && patch.strategy !== 'fill-first' && patch.strategy !== 'least-used') throw new Error('未知的选号策略')
       next.strategy = patch.strategy
     }
     if (patch.defaultEffort !== undefined) {
-      if (patch.defaultEffort !== 'auto' && !EFFORT_SET.has(patch.defaultEffort)) throw new Error('Unknown reasoning effort')
+      if (patch.defaultEffort !== 'auto' && !EFFORT_SET.has(patch.defaultEffort)) throw new Error('未知的思考深度')
       next.defaultEffort = patch.defaultEffort
     }
     if (patch.quotaCooldownMinutes !== undefined) {
       const minutes = Number(patch.quotaCooldownMinutes)
-      if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('Quota cooldown must be a positive number of minutes')
+      if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('额度冷却时间必须是正数（分钟）')
       next.quotaCooldownMinutes = Math.min(minutes, 1440)
     }
     if (patch.contextWindowK !== undefined) {
       const sizeK = Number(patch.contextWindowK)
-      if (!Number.isFinite(sizeK) || sizeK <= 0) throw new Error('Context size must be a positive number of K tokens')
-      next.contextWindowK = Math.min(sizeK, 4096)
+      if (!Number.isFinite(sizeK) || sizeK <= 0) throw new Error('上下文大小必须是正数（K tokens）')
+      next.contextWindowK = Math.min(sizeK, MAX_CONTEXT_WINDOW_K)
     }
     await this.applyConfigChange((config) => {
       config.strategy = next.strategy
@@ -946,6 +1013,7 @@ class AdaptionPool {
       config.quotaCooldownMinutes = next.quotaCooldownMinutes
       config.contextWindowK = next.contextWindowK
     })
+    try { this.onCatalogChanged?.() } catch (error) { this.warn(`dsh-adaption-connect: catalog refresh failed: ${error?.message ?? error}`) }
     return { strategy: this.config.strategy, defaultEffort: this.config.defaultEffort, quotaCooldownMinutes: this.config.quotaCooldownMinutes, contextWindowK: this.config.contextWindowK }
   }
 
@@ -953,12 +1021,14 @@ class AdaptionPool {
 
   status() {
     const now = Date.now()
+    const activeAccountId = this.orderedCandidates(now)[0]?.id ?? null
     return {
       ok: true,
       provider: PROVIDER_ID,
       providerName: PROVIDER_NAME,
       baseUrl: BASE_URL,
       settingsNs: this.settingsNs ?? null,
+      activeAccountId,
       settings: {
         strategy: this.config.strategy,
         defaultEffort: this.config.defaultEffort,
@@ -992,10 +1062,17 @@ class AdaptionPool {
       }),
       models: this.effectiveModels().map((m) => {
         const meta = BUILTIN_BY_ID.get(m.id)
-        const modelMax = num(m.contextWindow) || meta?.contextWindow || FALLBACK_CONTEXT_WINDOW
-        const contextWindow = Math.min(modelMax, Math.max(1, num(this.config.contextWindowK) || 512) * 1024)
+        const contextWindow = contextWindowFor(m, meta, this.config.contextWindowK)
         const maxTokens = maxOutputTokensFor(m, meta, contextWindow)
-        return { id: m.id, name: m.name, contextWindow, maxTokens }
+        const baseName = m.name || meta?.name || m.id
+        return {
+          id: m.id,
+          name: modelDisplayName(baseName, contextWindow, meta),
+          baseName,
+          contextWindow,
+          maxTokens,
+          price: meta?.price ?? null,
+        }
       }),
       lastRefreshAt: this.runtime.lastRefreshAt,
       lastRefreshError: this.runtime.lastRefreshError,
@@ -1028,7 +1105,7 @@ class AdaptionPool {
     if (kind === 'models') {
       const account = typeof payload.accountId === 'string' && payload.accountId !== ''
         ? accounts.find((a) => a.id === payload.accountId)
-        : accounts[0]
+        : this.orderedCandidates()[0] ?? accounts[0]
       if (!account) throw new Error('没有可用于模型探测的账号')
       for (const model of this.effectiveModels()) {
         targets.push({ id: `m:${model.id}`, name: model.id, accountId: account.id, accountName: account.name, model: model.id })
@@ -1058,7 +1135,14 @@ class AdaptionPool {
             result = { ...target, ok: outcome.ok === true, status: outcome.status, latencyMs: outcome.latencyMs, error: outcome.ok === true ? '' : outcome.error }
           } else {
             const outcome = await this.probe({ accountId: target.accountId })
-            result = { ...target, ok: outcome.ok === true, status: outcome.status, latencyMs: outcome.latencyMs, error: outcome.ok === true ? '' : outcome.error }
+            result = {
+              ...target,
+              ok: outcome.ok === true,
+              status: outcome.status,
+              latencyMs: outcome.latencyMs,
+              error: outcome.ok === true ? '' : outcome.error,
+              ...(Array.isArray(outcome.models) ? { modelCount: outcome.models.length } : {}),
+            }
           }
           run.results.push(result)
           run.done += 1
@@ -1103,7 +1187,7 @@ class AdaptionPool {
     try {
       body = JSON.parse(text)
     } catch {
-      return { ok: false, status: response.status, error: 'Adaption returned a non-JSON /models response', latencyMs }
+      return { ok: false, status: response.status, error: '上游返回了无法解析的模型列表', latencyMs }
     }
     const models = []
     for (const item of Array.isArray(body?.data) ? body.data : []) {
@@ -1175,9 +1259,9 @@ class AdaptionPool {
     try {
       body = JSON.parse(text)
     } catch {
-      this.applyProbeResult(account, { ok: false, status: response.status, error: 'Adaption returned a non-JSON response', latencyMs })
+      this.applyProbeResult(account, { ok: false, status: response.status, error: '上游返回了无法解析的响应', latencyMs })
       this.persist()
-      return { ok: false, status: response.status, error: 'Adaption returned a non-JSON response', latencyMs }
+      return { ok: false, status: response.status, error: '上游返回了无法解析的响应', latencyMs }
     }
     const raw = body?.usage
     if (raw && typeof raw === 'object') {
@@ -1199,9 +1283,10 @@ class AdaptionPool {
       ? this.findAccount(payload.accountId)
       : this.orderedCandidates()[0]
         ?? this.config.accounts.find((a) => typeof a.apiKey === 'string' && a.apiKey !== '')
-    if (!account) throw new Error('No account with an API key')
+    if (!account) throw new Error('没有可用账号，请先添加并启用账号')
     if (typeof payload.model === 'string' && payload.model.trim() !== '') {
-      return this.probeModel(account, payload.model.trim(), AbortSignal.timeout(30000))
+      const outcome = await this.probeModel(account, payload.model.trim(), AbortSignal.timeout(30000))
+      return { ...outcome, accountId: account.id, accountName: account.name }
     }
     const signal = AbortSignal.timeout(15000)
     const result = await this.fetchHostedModels(account, signal)
@@ -1216,7 +1301,7 @@ class AdaptionPool {
   async refreshModels(accountId) {
     const targets = this.config.accounts.filter((a) => a.enabled && a.apiKey && (!accountId || a.id === accountId))
     if (targets.length === 0) {
-      const error = accountId ? 'Account not found or disabled' : 'No enabled account with an API key'
+      const error = accountId ? '账号不存在或已停用' : '没有已启用且配置了 API Key 的账号'
       this.runtime.lastRefreshError = error
       this.runtime.lastRefreshAt = Date.now()
       this.persist()
@@ -1260,7 +1345,7 @@ class AdaptionPool {
       try { this.onCatalogChanged?.() } catch (error) { this.warn(`dsh-adaption-connect: catalog change failed: ${error?.message ?? error}`) }
       return { ok: true, count: ordered.length, errors }
     }
-    const error = errors.join('; ') || 'Adaption returned no models'
+    const error = errors.join('; ') || 'Adaption 没有返回任何模型'
     this.runtime.lastRefreshAt = Date.now()
     this.runtime.lastRefreshError = clampText(error, 400)
     this.persist()
@@ -1281,8 +1366,7 @@ class AdaptionPool {
     const meta = BUILTIN_BY_ID.get(modelId)
     if (!entry && !meta) return undefined
     const input = [...(meta?.input ?? ['text'])]
-    const modelMax = num(entry?.contextWindow) || meta?.contextWindow || FALLBACK_CONTEXT_WINDOW
-    const contextWindow = Math.min(modelMax, Math.max(1, num(this.config.contextWindowK) || 512) * 1024)
+    const contextWindow = contextWindowFor(entry, meta, this.config.contextWindowK)
     const defaultMaxTokens = maxOutputTokensFor(entry, meta, contextWindow)
     const effortIds = effortsForModel(modelId)
     const efforts = effortIds.map((id) => ({ id, name: EFFORT_LABELS[id] }))
@@ -1291,7 +1375,7 @@ class AdaptionPool {
     return {
       provider: PROVIDER_ID,
       id: modelId,
-      name: entry?.name || meta?.name || modelId,
+      name: modelDisplayName(entry?.name || meta?.name || modelId, contextWindow, meta),
       inputModalities: input,
       context: { contextWindow },
       defaultMaxTokens,
@@ -1308,8 +1392,7 @@ class AdaptionPool {
     return list.map((entry) => {
       const meta = BUILTIN_BY_ID.get(entry.id)
       const input = meta?.input ?? ['text']
-      const modelMax = num(entry.contextWindow) || meta?.contextWindow || FALLBACK_CONTEXT_WINDOW
-      const contextWindow = Math.min(modelMax, Math.max(1, num(this.config.contextWindowK) || 512) * 1024)
+      const contextWindow = contextWindowFor(entry, meta, this.config.contextWindowK)
       const maxTokens = maxOutputTokensFor(entry, meta, contextWindow)
       const thinkingLevelMap = {}
       for (const id of effortsForModel(entry.id)) {
@@ -1317,7 +1400,7 @@ class AdaptionPool {
       }
       return {
         id: entry.id,
-        name: entry.name || meta?.name || entry.id,
+        name: modelDisplayName(entry.name || meta?.name || entry.id, contextWindow, meta),
         api: 'openai-responses',
         provider: PROVIDER_ID,
         baseUrl: BASE_URL,
@@ -1408,26 +1491,30 @@ class AdaptionAdapter extends LlmAdapter {
 
   async listModels(provider) {
     if (provider !== PROVIDER_ID) return []
-    return this.pool.effectiveModels().map((m) => ({ provider: PROVIDER_ID, id: m.id, name: m.name }))
+    return this.pool.effectiveModels().map((m) => {
+      const meta = BUILTIN_BY_ID.get(m.id)
+      const contextWindow = contextWindowFor(m, meta, this.pool.config.contextWindowK)
+      return { provider: PROVIDER_ID, id: m.id, name: modelDisplayName(m.name || meta?.name || m.id, contextWindow, meta) }
+    })
   }
 
   async resolveModel(provider, model) {
     if (provider !== PROVIDER_ID) {
-      throw new LlmError(`adaption adapter does not own provider "${provider}"`, 'NO_ADAPTER')
+      throw new LlmError(`Adaption 适配器不处理提供方 "${provider}"`, 'NO_ADAPTER')
     }
     const info = this.pool.resolveModelInfo(model)
-    if (!info) throw new LlmError(`model "${model}" is not available from Adaption`, 'UNKNOWN_MODEL')
+    if (!info) throw new LlmError(`模型不可用：${model}`, 'UNKNOWN_MODEL')
     return info
   }
 
   async *stream(options) {
     if (options.provider !== PROVIDER_ID) {
-      throw new LlmError(`adaption adapter does not own provider "${options.provider}"`, 'NO_ADAPTER')
+      throw new LlmError(`Adaption 适配器不处理提供方 "${options.provider}"`, 'NO_ADAPTER')
     }
     const model = options.model
     const info = this.pool.resolveModelInfo(model)
     if (!info) {
-      yield finishError({ code: 'UNKNOWN_MODEL', message: `Adaption model "${model}" is not available` })
+      yield finishError({ code: 'UNKNOWN_MODEL', message: `模型不可用：${model}` })
       return
     }
 
@@ -1446,9 +1533,9 @@ class AdaptionAdapter extends LlmAdapter {
         const anyUsable = this.pool.config.accounts.some((a) => this.pool.accountUsable(a, Date.now()))
         if (!anyUsable) {
           const reason = this.pool.config.accounts.some((a) => a.enabled && a.apiKey)
-            ? 'all enabled Adaption accounts are invalid or disabled'
-            : 'no enabled Adaption account with an API key is configured'
-          yield finishError(surfaceWaitFailure({ code: 'AUTH', message: `Adaption: ${reason}. Add, enable, or reset an account in Settings → Adaption.` }))
+            ? '已启用的账号均无效或已停用'
+            : '尚未配置可用的账号'
+          yield finishError(surfaceWaitFailure({ code: 'AUTH', message: `Adaption：${reason}，请在 设置 → Adaption 中添加、启用或重置账号。` }))
           return
         }
         const nextAt = this.pool.nextReadyAt()
@@ -1462,8 +1549,8 @@ class AdaptionAdapter extends LlmAdapter {
         yield finishError(surfaceWaitFailure(lastFailure ?? {
           code: 'RATE_LIMIT',
           message: delay > 0
-            ? `Adaption: all usable accounts are cooling down for about ${Math.ceil(delay / 1000)}s (rate limit / quota). Try again shortly.`
-            : 'Adaption: no usable account is ready right now.',
+            ? `Adaption：所有可用账号都在冷却中（限流或额度用尽），约 ${Math.ceil(delay / 1000)} 秒后重试。`
+            : 'Adaption：当前没有可用账号，请稍后重试。',
         }, delay))
         return
       }
@@ -1532,7 +1619,7 @@ class AdaptionAdapter extends LlmAdapter {
         lastFailure = failure
         if (emitted || !verdict.retryable) {
           yield { type: 'usage', usage: attemptUsage }
-          yield finishError(surfaceFailure(failure))
+          yield finishError(surfaceFailure(localizeFailure(failure)))
           return
         }
         // Retryable failure before any content was streamed: try the next account.
@@ -1550,7 +1637,7 @@ class AdaptionAdapter extends LlmAdapter {
         if (!completed) { yield finishAborted(); return }
         continue
       }
-      yield finishError(surfaceWaitFailure(lastFailure ?? { code: 'SERVER', message: 'Adaption: all accounts failed' }))
+      yield finishError(surfaceWaitFailure(lastFailure ? localizeFailure(lastFailure) : { code: 'SERVER', message: '上游服务暂时不可用，请稍后重试' }))
       return
     }
   }
@@ -1598,7 +1685,7 @@ function readJsonBody(req) {
 function makeStatusHandler(pool, credentialConfigured) {
   return async (req, res) => {
     if (req.method !== 'GET') {
-      sendJson(res, 405, { ok: false, error: 'Method not allowed' })
+      sendJson(res, 405, { ok: false, error: '不支持的请求方法' })
       return
     }
     try {
@@ -1616,14 +1703,14 @@ function makeStatusHandler(pool, credentialConfigured) {
 function makeActionHandler(pool, importFromDshCredential) {
   return async (req, res) => {
     if (req.method !== 'POST') {
-      sendJson(res, 405, { ok: false, error: 'Method not allowed' })
+      sendJson(res, 405, { ok: false, error: '不支持的请求方法' })
       return
     }
     let payload
     try {
       payload = await readJsonBody(req)
     } catch (error) {
-      sendJson(res, 400, { ok: false, error: error?.message ?? 'Invalid request body' })
+      sendJson(res, 400, { ok: false, error: error?.message ?? '请求体无效' })
       return
     }
     const action = typeof payload?.action === 'string' ? payload.action : ''
@@ -1673,7 +1760,7 @@ function makeActionHandler(pool, importFromDshCredential) {
           result = await importFromDshCredential()
           break
         default:
-          sendJson(res, 400, { ok: false, error: `Unknown action "${action}"` })
+          sendJson(res, 400, { ok: false, error: `未知操作："${action}"` })
           return
       }
       sendJson(res, 200, { ok: true, result, status: pool.status() })
@@ -1774,12 +1861,13 @@ export function apply(ctx, config) {
         if (request && request.provider && request.provider !== PROVIDER_ID) return []
         return pool.effectiveModels().map((m) => {
           const meta = BUILTIN_BY_ID.get(m.id)
-          const contextWindow = meta?.contextWindow ?? 131072
+          const contextWindow = contextWindowFor(m, meta, pool.config.contextWindowK)
+          const maxTokens = maxOutputTokensFor(m, meta, contextWindow)
           return {
             id: m.id,
-            name: m.name || meta?.name || m.id,
+            name: modelDisplayName(m.name || meta?.name || m.id, contextWindow, meta),
             contextWindow,
-            maxTokens: contextWindow,
+            maxTokens,
             inputModalities: [...(meta?.input ?? ['text'])],
           }
         })

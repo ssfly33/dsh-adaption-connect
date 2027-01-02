@@ -66,7 +66,7 @@ Restart the DSH process after installing, updating or removing the plugin. Then 
 | `strategy` | `fill-first` | `fill-first`, `round-robin` or `least-used`. |
 | `defaultEffort` | `auto` | Default reasoning depth (`auto` = omit `reasoning_effort`). |
 | `quotaCooldownMinutes` | `30` | How long an account is skipped after its credits are exhausted (402/quota). |
-| `contextWindowK` | `512` | Context size reported for Adaption models, in K tokens (capped per model at its own limit). |
+| `contextWindowK` | `4096` | Context size cap reported for Adaption models, in K tokens (the largest allowed; each model uses the smaller of this and its own maximum, so with the default every model gets its full window). |
 | `models` | `[]` | Catalog last fetched from Adaption; empty means the built-in list. |
 
 Settings live in the profile's `cordis.patch.yml` under this plugin's entry — the same place WorkBuddy keeps its
@@ -77,6 +77,11 @@ never overwrites them.
 > Context size: `contextWindowK` is what DSH reports to the model picker. If you also run a prompt-rewriting proxy such
 > as `billion-context`, declare the same `context` / `output` values for these model ids there, otherwise the proxy may
 > inflate `max_output_tokens` past what Adaption accepts and trigger a 429.
+
+> Model names: the model picker shows each model as `Name · <context>M · x<input price>` — for example
+> `DeepSeek V4.1 Flash · 1M · x0.30`. Context is in M tokens (`1024 × 1024`) after applying `contextWindowK`, and the
+> multiplier is the input price in credits per 1M tokens as copied from Adaption's pricing (same numbers as the table
+> below). The id stays visible in **Settings → Adaption → 模型**.
 
 ## How failover works
 
@@ -114,6 +119,15 @@ Built-in hosted models (prices in credits per 1M tokens; `cached` is cached inpu
 
 Refresh the catalog to pick up models Adaption adds later. Prices are copied from Adaption's documentation and are only
 used for the local estimate.
+
+The settings page splits the pool into three tabs — 账号 (accounts), 模型 (models) and 设置 (settings) — and shows the
+same `context · multiplier` suffix next to every model name. The **账号检测** toolbar at the top of the accounts tab
+checks every enabled account (model list only, no credits); the **模型检测** toolbar at the top of the models tab tests
+the selected model or all models (a minimal chat request each, at most 8 tokens). Progress is shown in the toolbar and
+every result appears directly in the matching account or model card. Runtime errors are shown as concise Chinese
+summaries — e.g. `触发限流，请稍后重试`, `额度用尽，请充值或更换账号`, `API Key 无效或已失效` — instead of raw upstream
+wording. **设置 → 上下文大小上限** is the `contextWindowK` cap; it defaults to 4096 (the maximum), so every model uses
+its full context window.
 
 ## Troubleshooting
 
@@ -161,8 +175,12 @@ dsh plugin --profile desktop add github:ssfly33/dsh-adaption-connect
 1. 在 **设置 → Adaption** 填入 API Key（可命名、可填充值额度），点「添加并检测」，成功后会显示找到的模型数。
 2. 点「刷新模型列表」，然后在聊天界面的模型选择器里选择 `Adaption` 下的模型。
 3. 选号策略：`fill-first`（默认，先用第一个直到用尽或失败）、`round-robin`（每次成功后换下一个）或 `least-used`（优先选最近一分钟请求最少、消耗最少的账号）。所有账号都在冷却时，会等最早解冻的那个并重试一次。同一会话（含子代理）默认 24 小时内保持上次成功的账号，新会话才推进轮换。
-4. 批量操作：在「批量导入」框里每行粘贴一个 Key（空白行与重复 Key 自动跳过）；「批量检测全部账号 / 全部模型」在后台逐个检测并显示进度；「显示完整 Key」用于查看/复制已保存的 Key。
+4. 批量操作：在「批量导入」框里每行粘贴一个 Key（空白行与重复 Key 自动跳过）；「显示完整 Key」用于查看/复制已保存的 Key。原「诊断」标签页已移除：账号 tab 顶部的「检测全部账号」只请求模型列表（不消耗 credits），模型 tab 顶部的「检测模型 / 检测全部模型」会发送最小对话请求（最多 8 tokens，消耗少量 credits）；进度显示在顶部工具栏，结果直接显示在对应的账号或模型卡片中。
 5. 思考深度：托管模型向 DSH 暴露 `off / minimal / low / medium / high / xhigh / max`，映射为 Adaption 的 `reasoning_effort`；可设「默认思考深度」，选 `auto` 时不发该字段。
+
+### 错误提示
+
+运行中出现的错误会以简洁中文摘要显示，例如「触发限流，请稍后重试」「额度用尽，请充值或更换账号」「API Key 无效或已失效」「请求超时，请稍后重试」，不再直接展示上游的英文原始报错。
 
 ### 用量说明
 
